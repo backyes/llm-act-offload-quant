@@ -90,7 +90,7 @@ def compute_layer_times_ms(
     fwd_flops_eff = fwd_flops * (1.0 + act.quant_overhead_ratio)
     bwd_flops_eff = bwd_flops * (1.0 + act.recompute_bwd_flops_ratio + act.quant_overhead_ratio)
 
-    achieved_flops_s = hw.gpu_bf16_tflops * 1e12 * hw.gpu_compute_eff
+    achieved_flops_s = hw.achieved_tflops_for_precision(dist.compute_dtype) * 1e12
     fwd_compute_ms = (fwd_flops_eff / achieved_flops_s) * 1000.0
     bwd_compute_ms = (bwd_flops_eff / achieved_flops_s) * 1000.0
 

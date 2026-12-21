@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 FrameworkType = Literal["fsdp", "megatron", "deepspeed"]
+ComputePrecision = Literal["bf16", "fp8", "fp4"]
+ActivationPrecision = Literal["bf16", "fp8", "fp4"]
 AttentionType = Literal[
     "gqa",              # Standard Grouped-Query Attention with FlashAttention
     "mla",              # Multi-Head Latent Attention (compressed KV)
@@ -27,6 +29,7 @@ ActivationStrategy = Literal[
     "selective_ac",       # Selective recomputation (recompute attention/nonlinearities, no DDR offload)
     "ddr_offload_bf16",   # Full-layer BF16 activation offloading to DDR (zero recompute FLOPs)
     "ddr_offload_fp8",    # Full-layer FP8-compressed activation offloading to DDR
+    "ddr_offload_fp4",    # Full-layer FP4/MXFP4-compressed activation offloading to DDR
     "hybrid_sac_offload", # Selective AC + offload remaining linear/MLP activations to DDR
 ]
 OffloadGranularity = Literal[
@@ -139,7 +142,9 @@ class HardwareConfig:
     gpu_name: str
     gpu_hbm_gb: float
     gpu_bf16_tflops: float
-    gpu_compute_eff: float = 0.48          # Achieved GEMM/Attn efficiency on layer compute
+    gpu_fp8_tflops: Optional[float] = None     # Auto-defaults to 2x BF16 if None
+    gpu_fp4_tflops: Optional[float] = None     # None if GPU lacks native FP4 Tensor Cores (e.g. H100/H200)
+    gpu_compute_eff: float = 0.48              # Achieved BF16 GEMM/Attn efficiency on layer compute
     gpu_hbm_bw_tb_s: float = 3.35
     gpus_per_node: int = 8
     num_nodes: int = 32
@@ -208,6 +213,30 @@ class HardwareConfig:
     def ddr_eff_mixed_bw_per_node_gb_s(self) -> float:
         return self.ddr_peak_bw_per_node_gb_s * self.ddr_mixed_rw_eff
 
+    def supports_compute_precision(self, compute_dtype: ComputePrecision) -> bool:
+        """Return True if this GPU natively supports the requested compute precision."""
+        if compute_dtype == "fp4":
+            return self.gpu_fp4_tflops is not None and self.gpu_fp4_tflops > 0
+        return True
+
+    def peak_tflops_for_precision(self, compute_dtype: ComputePrecision) -> float:
+        """Return peak dense Tensor Core TFLOPS for the given compute precision."""
+        if compute_dtype == "bf16":
+            return self.gpu_bf16_tflops
+        if compute_dtype == "fp8":
+            return self.gpu_fp8_tflops if self.gpu_fp8_tflops is not None else self.gpu_bf16_tflops * 2.0
+        if compute_dtype == "fp4":
+            if self.gpu_fp4_tflops is not None:
+                return self.gpu_fp4_tflops
+            return self.peak_tflops_for_precision("fp8")
+        raise ValueError(f"Unsupported compute_dtype: {compute_dtype}")
+
+    def achieved_tflops_for_precision(self, compute_dtype: ComputePrecision) -> float:
+        """Return achieved effective TFLOPS accounting for precision-specific kernel efficiency."""
+        peak = self.peak_tflops_for_precision(compute_dtype)
+        eff_scale = {"bf16": 1.0, "fp8": 0.90, "fp4": 0.80}[compute_dtype]
+        return peak * self.gpu_compute_eff * eff_scale
+
 
 @dataclass
 class DistributedConfig:
@@ -220,11 +249,14 @@ class DistributedConfig:
     ep_size: int = 8
     dp_size: Optional[int] = None
     sequence_parallel: bool = True
+    # Compute & Activation precision controls
+    compute_dtype: ComputePrecision = "bf16"
+    activation_dtype: Optional[ActivationPrecision] = None    # Overrides offload precision if set
     # Activation strategy (unified high-level knob + fine-grained controls)
     activation_strategy: ActivationStrategy = "ddr_offload_bf16"
     offload_ratio: float = 1.0              # Fraction of effective layers offloaded (when offload active)
     offload_granularity: Optional[OffloadGranularity] = None  # Auto-derived from activation_strategy if None
-    offload_dtype_bytes: Optional[float] = None               # Auto-derived (2.0 BF16 / 1.0 FP8) if None
+    offload_dtype_bytes: Optional[float] = None               # Auto-derived (2.0 BF16 / 1.0 FP8 / 0.5 FP4)
     prefetch_depth: int = 2                 # HBM staging buffer depth (2 = double buffering)
     overlap_efficiency: float = 0.85        # Effective compute window usable for async DMA overlap
     pinned_frag_factor: float = 1.25        # Slab fragmentation + pinned ring-buffer + NUMA alignment
@@ -270,6 +302,7 @@ class DistributedConfig:
         return self.activation_strategy in (
             "ddr_offload_bf16",
             "ddr_offload_fp8",
+            "ddr_offload_fp4",
             "hybrid_sac_offload",
         ) and self.offload_ratio > 0.0
 
@@ -285,14 +318,35 @@ class DistributedConfig:
             "selective_ac": "selective_attn_recompute",
             "ddr_offload_bf16": "full_layer",
             "ddr_offload_fp8": "full_layer",
+            "ddr_offload_fp4": "full_layer",
             "hybrid_sac_offload": "selective_attn_recompute",
         }
         return mapping[self.activation_strategy]
 
     @property
+    def resolved_activation_dtype_name(self) -> ActivationPrecision:
+        if self.activation_dtype is not None:
+            return self.activation_dtype
+        if self.offload_dtype_bytes is not None:
+            if self.offload_dtype_bytes <= 0.6:
+                return "fp4"
+            if self.offload_dtype_bytes <= 1.2:
+                return "fp8"
+            return "bf16"
+        if self.activation_strategy == "ddr_offload_fp4":
+            return "fp4"
+        if self.activation_strategy == "ddr_offload_fp8":
+            return "fp8"
+        return "bf16"
+
+    @property
     def resolved_offload_dtype_bytes(self) -> float:
         if self.offload_dtype_bytes is not None:
             return self.offload_dtype_bytes
+        if self.activation_dtype is not None:
+            return {"bf16": 2.0, "fp8": 1.0, "fp4": 0.5}[self.activation_dtype]
+        if self.activation_strategy == "ddr_offload_fp4":
+            return 0.5
         if self.activation_strategy == "ddr_offload_fp8":
             return 1.0
         return 2.0
@@ -475,6 +529,20 @@ class DDRRequirementsReport:
     # 6. Hardware Sizing Recommendations
     min_ddr_channels_per_socket_ddr5_6400: int
     min_pcie_gen_recommendation: str
+    # 7. Precision & Granular Read/Write I/O Telemetry
+    compute_dtype: str = "bf16"
+    activation_dtype: str = "bf16"
+    effective_gpu_peak_tflops: float = 0.0
+    avg_write_gb_s_per_gpu: float = 0.0          # Time-averaged sustained write volume per second per GPU
+    avg_read_gb_s_per_gpu: float = 0.0           # Time-averaged sustained read volume per second per GPU
+    avg_read_gb_s_per_node: float = 0.0          # Time-averaged sustained read volume per second per node
+    write_size_per_layer_mb: float = 0.0         # Macro per-layer DMA write payload size (MB)
+    read_size_per_layer_mb: float = 0.0          # Macro per-layer DMA read payload size (MB)
+    avg_write_size_per_tensor_mb: float = 0.0    # Micro per-tensor (`save_on_cpu`) avg write size (MB)
+    writes_per_sec_per_gpu: float = 0.0          # Layer-level DMA write ops/s per GPU
+    reads_per_sec_per_gpu: float = 0.0           # Layer-level DMA read ops/s per GPU
+    write_bw_utilization_pct: float = 0.0        # Peak D2H write demand / Effective D2H write BW (%)
+    read_bw_utilization_pct: float = 0.0         # Peak H2D read demand / Effective H2D read BW (%)
     recommendations: list[str] = field(default_factory=list)
 
 

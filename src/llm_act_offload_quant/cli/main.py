@@ -23,6 +23,8 @@ from ..evaluation import (
     compare_recomp_vs_offload,
     evaluate_ddr_requirements,
     evaluate_media_matrix,
+    export_panorama_json,
+    generate_panorama_dataset,
 )
 from ..tracing import simulate_trace_offload, trace_symbolic_dryrun
 from .formatting import format_ddr_report, format_strategy_comparison, format_table
@@ -65,6 +67,10 @@ def _resolve_model_hw_dist(args: argparse.Namespace):
             dist.ulysses_sp_size = args.cp
     if args.ep is not None:
         dist.ep_size = args.ep
+    if getattr(args, "compute_dtype", None):
+        dist.compute_dtype = args.compute_dtype
+    if getattr(args, "act_dtype", None):
+        dist.activation_dtype = args.act_dtype
     if getattr(args, "strategy", None) and not getattr(args, "torchtitan_config", None):
         dist.activation_strategy = args.strategy
     if getattr(args, "offload_ratio", None) is not None:
@@ -96,6 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--hw", default="h200_pcie5_ddr5_6400", choices=list(get_hardware_presets()))
         p.add_argument("--num-nodes", type=int, default=32, help="Number of 8-GPU nodes (default: 32 = 256 GPUs)")
         p.add_argument("--framework", default="megatron", choices=["fsdp", "megatron", "deepspeed"])
+        p.add_argument("--compute-dtype", default="bf16", choices=["bf16", "fp8", "fp4"])
+        p.add_argument("--act-dtype", default=None, choices=["bf16", "fp8", "fp4"])
         p.add_argument("--seq-len", type=int, default=None)
         p.add_argument("--mbs", type=int, default=None)
         p.add_argument("--gbs", type=int, default=None)
@@ -114,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument(
         "--strategy",
         default="ddr_offload_bf16",
-        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "hybrid_sac_offload"],
+        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "ddr_offload_fp4", "hybrid_sac_offload"],
     )
     p_an.add_argument("--offload-ratio", type=float, default=1.0)
 
@@ -151,11 +159,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument(
         "--strategy",
         default="ddr_offload_fp8",
-        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "hybrid_sac_offload"],
+        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "ddr_offload_fp4", "hybrid_sac_offload"],
     )
     p_tr.add_argument("--export-trace-ir", default=None, help="Save ExecutionTrace IR JSON to file")
     p_tr.add_argument("--export-chrome-trace", default=None, help="Export Perfetto/Chrome Trace timeline JSON")
     p_tr.add_argument("--show-layer-ops", action="store_true", help="Print layer-0 compute ops, comms, and saved tensors")
+
+    p_pan = sub.add_parser(
+        "panorama",
+        help="Generate multi-model x multi-GPU x compute/activation precision Pareto panorama dataset",
+    )
+    p_pan.add_argument("--seq-len", type=int, default=32768)
+    p_pan.add_argument("--num-nodes", type=int, default=32)
+    p_pan.add_argument("--tokens-t", type=float, default=15.0)
+    p_pan.add_argument("--output-json", default=None, help="Write panoramic JSON dataset to file")
 
     return parser
 
@@ -375,6 +392,26 @@ def main(argv: list[str] | None = None) -> int:
             ]
             print(format_table(["Tensor", "Producer", "Local Shape", "Dtype", "Size", "Offload"], a_rows))
 
+        return 0
+
+    if args.command == "panorama":
+        if args.output_json:
+            data = export_panorama_json(
+                args.output_json,
+                seq_len=args.seq_len,
+                num_nodes=args.num_nodes,
+                training_tokens_t=args.tokens_t,
+            )
+            print(
+                f"Exported {len(data['points'])} panoramic benchmark points to {args.output_json}"
+            )
+        else:
+            data = generate_panorama_dataset(
+                seq_len=args.seq_len,
+                num_nodes=args.num_nodes,
+                training_tokens_t=args.tokens_t,
+            )
+            print(json.dumps(data, indent=2))
         return 0
 
     return 1

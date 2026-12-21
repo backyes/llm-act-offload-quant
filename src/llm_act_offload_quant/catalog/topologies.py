@@ -11,6 +11,7 @@ def get_default_cost_config(hw_key: str = "h200_pcie5_ddr5_6400") -> CostConfig:
         "h100_pcie5_ddr5_5600": 2.60,
         "h200_pcie5_ddr5_6400": 3.40,
         "cxl3_ddr5_pool_node": 3.40,
+        "custom_4000t_pcie6_mrdimm": 4.40,
         "b200_pcie6_mrdimm8800": 4.80,
         "gb200_nvl_c2c_lpddr5x": 5.40,
     }

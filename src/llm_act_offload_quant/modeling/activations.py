@@ -128,7 +128,12 @@ def compute_layer_activations(
         raw_offload = saved_after_recomp * (0.98 if granularity != "checkpoint_boundary" else 1.0)
         hbm_retained = saved_after_recomp - raw_offload
         offloadable_bytes = raw_offload * compress_ratio
-        quant_overhead = 0.025 if dist.resolved_offload_dtype_bytes < float(dt) else 0.0
+        if dist.resolved_offload_dtype_bytes <= 0.6:
+            quant_overhead = 0.045  # FP4 / MXFP4 block-scaled quant/dequant overhead
+        elif dist.resolved_offload_dtype_bytes < float(dt):
+            quant_overhead = 0.025  # FP8 per-tensor/group quant/dequant overhead
+        else:
+            quant_overhead = 0.0
     else:
         offloadable_bytes = 0.0
         hbm_retained = saved_after_recomp

@@ -22,7 +22,8 @@ def format_ddr_report(rep: DDRRequirementsReport) -> str:
     a = rep.arch
     lines = [
         f"=== DDR Activation Offload Report: {a.model_name} [{a.framework.upper()} | {a.activation_strategy}] ===",
-        f"Hardware: {a.hardware_name} | Total GPUs: {a.total_gpus} "
+        f"Hardware: {a.hardware_name} | Compute={rep.compute_dtype.upper()} ({rep.effective_gpu_peak_tflops:.0f} TFLOPS/GPU) | "
+        f"ActOffload={rep.activation_dtype.upper()} | Total GPUs: {a.total_gpus} "
         f"(DP={a.dp_size}, TP={a.tp_size}, PP={a.pp_size}, CP={a.cp_size}, EP={a.ep_size})",
         f"Model Params: {a.total_params_b:.1f}B Total / {a.active_params_b:.1f}B Active | "
         f"Layers/Rank: {a.physical_layers_per_rank:.1f} phys -> {a.effective_layers_per_rank:.1f} eff | "
@@ -34,14 +35,18 @@ def format_ddr_report(rep: DDRRequirementsReport) -> str:
         f"  DDR Req per GPU / Node:       {rep.req_ddr_cap_per_gpu_gb:.1f} GB / {rep.req_ddr_cap_per_node_gb:.1f} GB "
         f"(Recommended Node DIMM Tier: {rep.recommended_node_ddr_gb} GB | Util: {rep.ddr_cap_utilization_pct:.1f}%)",
         "",
-        "[2. Bandwidth & Read/Write Asymmetry]",
-        f"  Req per-GPU D2H (Write) / H2D (Read): {rep.req_d2h_bw_per_gpu_gb_s:.1f} / {rep.req_h2d_bw_per_gpu_gb_s:.1f} GB/s "
+        "[2. Read vs. Write Bandwidth & Average Data Rate]",
+        f"  Peak Burst Write (D2H) / Read (H2D) per GPU: {rep.req_d2h_bw_per_gpu_gb_s:.1f} / {rep.req_h2d_bw_per_gpu_gb_s:.1f} GB/s "
         f"(W/R Asymmetry: {rep.rw_asymmetry_ratio:.2f}x)",
-        f"  Req Node DDR Write / Read / Mixed:    {rep.req_node_ddr_write_bw_gb_s:.1f} / "
+        f"  Sustained Avg Write / Read Rate per GPU:     {rep.avg_write_gb_s_per_gpu:.2f} / {rep.avg_read_gb_s_per_gpu:.2f} GB/s "
+        f"(Node Avg Write / Read: {rep.node_write_bw_sustained_gb_s:.1f} / {rep.avg_read_gb_s_per_node:.1f} GB/s)",
+        f"  Per-Write / Per-Read Transfer Size (Layer):  {rep.write_size_per_layer_mb:.1f} / {rep.read_size_per_layer_mb:.1f} MB "
+        f"(Per-Tensor Avg Write: {rep.avg_write_size_per_tensor_mb:.2f} MB | {rep.writes_per_sec_per_gpu:.1f} writes/s/GPU)",
+        f"  Avail Eff Write / Read BW per GPU:           {rep.effective_d2h_bw_per_gpu_gb_s:.1f} / {rep.effective_h2d_bw_per_gpu_gb_s:.1f} GB/s "
+        f"(Write Util: {rep.write_bw_utilization_pct:.1f}% | Read Util: {rep.read_bw_utilization_pct:.1f}%)",
+        f"  Req Node DDR Peak Write / Read / Mixed:      {rep.req_node_ddr_write_bw_gb_s:.1f} / "
         f"{rep.req_node_ddr_read_bw_gb_s:.1f} / {rep.req_node_ddr_mixed_bw_gb_s:.1f} GB/s "
         f"(Peak DDR Spec Needed: {rep.req_node_ddr_peak_bw_gb_s:.0f} GB/s)",
-        f"  Eff per-GPU D2H / H2D Available:      {rep.effective_d2h_bw_per_gpu_gb_s:.1f} / "
-        f"{rep.effective_h2d_bw_per_gpu_gb_s:.1f} GB/s (Interconnect: {rep.avail_interconnect_unidir_per_gpu_gb_s:.1f} GB/s)",
         "",
         "[3. Performance & Bottleneck Diagnosis]",
         f"  Primary Bottleneck: {rep.primary_bottleneck} | Overlap Hidden: {rep.overlap_efficiency_achieved_pct:.1f}%",

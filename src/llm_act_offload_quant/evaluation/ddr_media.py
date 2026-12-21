@@ -139,7 +139,8 @@ def evaluate_ddr_requirements(
 
     tokens_per_step = model.global_batch_size * model.seq_len
     tokens_per_sec = tokens_per_step / (final_step_time_ms / 1000.0)
-    peak_cluster_flops_s = hw.gpu_bf16_tflops * 1e12 * hw.total_gpus
+    eff_gpu_peak_tflops = hw.peak_tflops_for_precision(dist.compute_dtype)
+    peak_cluster_flops_s = eff_gpu_peak_tflops * 1e12 * hw.total_gpus
     total_useful_flops = arch.effective_model_flops_per_step * hw.total_gpus
     mfu_pct = (total_useful_flops / ((final_step_time_ms / 1000.0) * peak_cluster_flops_s)) * 100.0
 
@@ -156,13 +157,29 @@ def evaluate_ddr_requirements(
 
     # 4. Access Granularity, Latency & NUMA Topology
     dma_chunk_mb = arch.act_offload_per_layer_mb if arch.offload_enabled else 0.0
+    step_s = max(final_step_time_ms / 1000.0, 1e-6)
     if arch.offload_enabled and final_step_time_ms > 0:
-        transfers_per_step_node = (
-            2.0 * arch.offloaded_layers_per_rank * arch.grad_accum_steps * hw.gpus_per_node
-        )
-        dma_ops_per_sec = transfers_per_step_node / (final_step_time_ms / 1000.0)
+        writes_per_step_gpu = arch.offloaded_layers_per_rank * arch.grad_accum_steps
+        reads_per_step_gpu = arch.offloaded_layers_per_rank * arch.grad_accum_steps
+        writes_per_sec_gpu = writes_per_step_gpu / step_s
+        reads_per_sec_gpu = reads_per_step_gpu / step_s
+        transfers_per_step_node = (writes_per_step_gpu + reads_per_step_gpu) * hw.gpus_per_node
+        dma_ops_per_sec = transfers_per_step_node / step_s
     else:
+        writes_per_sec_gpu = 0.0
+        reads_per_sec_gpu = 0.0
         dma_ops_per_sec = 0.0
+
+    # Typical saved offloadable tensors per Transformer layer:
+    # Dense: ~9 tensors (norms/residuals, Q, K, V, O, MLP gate/up/swiglu); MoE: ~11-12 tensors
+    tensors_per_layer = (
+        1.0
+        if dist.resolved_granularity == "checkpoint_boundary"
+        else (12.0 if model.is_moe else 9.0)
+    )
+    write_size_layer_mb = dma_chunk_mb
+    read_size_layer_mb = dma_chunk_mb
+    avg_write_tensor_mb = (write_size_layer_mb / tensors_per_layer) if write_size_layer_mb > 0 else 0.0
 
     min_prefetch_depth = 3 if (hw.ddr_is_cxl or slowdown_pct > 5.0) else (2 if arch.offload_enabled else 0)
     max_tail_ms = max(0.05, arch.layer_fwd_window_ms * 0.015)
@@ -170,19 +187,32 @@ def evaluate_ddr_requirements(
     numa_channels_per_gpu = hw.ddr_channels_per_socket / max(hw.gpus_per_socket, 1.0)
     numa_balanced = (hw.gpus_per_node % max(1, hw.numa_sockets_per_node) == 0) and (numa_channels_per_gpu >= 2.0)
 
-    # 5. Endurance, Thermal & RAS Reliability
+    # 5. Endurance, Sustained Average Write/Read Rates, Thermal & RAS Reliability
     if arch.offload_enabled and final_step_time_ms > 0:
-        node_write_gb_per_step = (
-            layer_offload_gb * arch.offloaded_layers_per_rank * arch.grad_accum_steps * hw.gpus_per_node
-            + (arch.cpu_adam_step_ddr_bytes_per_gpu * 0.5 / GB) * hw.gpus_per_node
+        gpu_write_gb_step = (
+            layer_offload_gb * arch.offloaded_layers_per_rank * arch.grad_accum_steps
+            + (arch.cpu_adam_step_ddr_bytes_per_gpu * 0.5 / GB)
         )
-        node_write_bw_sustained = node_write_gb_per_step / (final_step_time_ms / 1000.0)
+        gpu_read_gb_step = (
+            layer_offload_gb * arch.offloaded_layers_per_rank * arch.grad_accum_steps
+            + (arch.cpu_adam_step_ddr_bytes_per_gpu * 0.5 / GB)
+        )
+        avg_write_gpu = gpu_write_gb_step / step_s
+        avg_read_gpu = gpu_read_gb_step / step_s
+        node_write_bw_sustained = avg_write_gpu * hw.gpus_per_node
+        avg_read_node = avg_read_gpu * hw.gpus_per_node
         node_tbw_day = (node_write_bw_sustained * 86400.0) / 1000.0
         dimm_tbw_day = node_tbw_day / max(1, hw.ddr_dimms_per_node)
     else:
+        avg_write_gpu = 0.0
+        avg_read_gpu = 0.0
         node_write_bw_sustained = 0.0
+        avg_read_node = 0.0
         node_tbw_day = 0.0
         dimm_tbw_day = 0.0
+
+    write_bw_util_pct = (req_d2h_gpu / max(eff_d2h_gpu, 1e-6)) * 100.0 if arch.offload_enabled else 0.0
+    read_bw_util_pct = (req_h2d_gpu / max(eff_h2d_gpu, 1e-6)) * 100.0 if arch.offload_enabled else 0.0
 
     cluster_total_ddr_tb = (max(hw.ddr_capacity_per_node_gb, rec_node_ddr_gb) * hw.num_nodes) / 1024.0
     if cluster_total_ddr_tb >= 500.0:
@@ -214,23 +244,23 @@ def evaluate_ddr_requirements(
     elif req_d2h_gpu <= 105.0:
         min_pcie = "PCIe Gen6 x16 (>=105 GB/s eff) or FP8 Offload over PCIe5"
     else:
-        min_pcie = "NVLink-C2C (>=400 GB/s) or Hybrid Selective-AC + FP8 Offload"
+        min_pcie = "NVLink-C2C (>=400 GB/s) or Hybrid Selective-AC + FP8/FP4 Offload"
 
     recs: list[str] = []
     if bottleneck == "HBM_OOM":
         recs.append(
             f"HBM OOM ({arch.hbm_total_current_gb:.1f} GB > {hw.gpu_hbm_gb:.0f} GB): "
-            f"enable DDR activation offloading, FP8 offload, or increase TP/PP/CP."
+            f"enable DDR activation offloading, FP8/FP4 offload, or increase TP/PP/CP."
         )
     if bottleneck == "DDR_CAPACITY_BOUND":
         recs.append(
             f"Host DDR insufficient ({req_cap_per_node_gb:.0f} GB needed > {hw.ddr_capacity_per_node_gb:.0f} GB): "
-            f"expand node DDR to >= {rec_node_ddr_gb} GB or use FP8/Selective-AC offload."
+            f"expand node DDR to >= {rec_node_ddr_gb} GB or use FP8/FP4/Selective-AC offload."
         )
     if bottleneck == "PCIE_INTERCONNECT_BOUND":
         recs.append(
             f"PCIe/Interconnect bottleneck ({req_d2h_gpu:.1f} GB/s req > {ic_fwd_eff:.1f} GB/s avail): "
-            f"enable FP8 activation compression (cuts D2H BW 2x) or upgrade to {min_pcie}."
+            f"enable FP8/FP4 activation compression or upgrade to {min_pcie}."
         )
     if bottleneck == "DDR_WRITE_BW_BOUND":
         recs.append(
@@ -292,6 +322,19 @@ def evaluate_ddr_requirements(
         thermal_throttling_risk=thermal_risk,
         min_ddr_channels_per_socket_ddr5_6400=min_ch_per_socket,
         min_pcie_gen_recommendation=min_pcie,
+        compute_dtype=dist.compute_dtype,
+        activation_dtype=dist.resolved_activation_dtype_name,
+        effective_gpu_peak_tflops=eff_gpu_peak_tflops,
+        avg_write_gb_s_per_gpu=avg_write_gpu,
+        avg_read_gb_s_per_gpu=avg_read_gpu,
+        avg_read_gb_s_per_node=avg_read_node,
+        write_size_per_layer_mb=write_size_layer_mb,
+        read_size_per_layer_mb=read_size_layer_mb,
+        avg_write_size_per_tensor_mb=avg_write_tensor_mb,
+        writes_per_sec_per_gpu=writes_per_sec_gpu,
+        reads_per_sec_per_gpu=reads_per_sec_gpu,
+        write_bw_utilization_pct=write_bw_util_pct,
+        read_bw_utilization_pct=read_bw_util_pct,
         recommendations=recs,
     )
 

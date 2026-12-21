@@ -54,10 +54,13 @@ from .distributed import (
 from .evaluation import (
     ALL_STRATEGIES,
     MediaTierEvaluation,
+    PanoramaPoint,
     compare_recomp_vs_offload,
     evaluate_ddr_requirements,
     evaluate_media_matrix,
     evaluate_strategy_tco,
+    export_panorama_json,
+    generate_panorama_dataset,
 )
 from .modeling import (
     compute_layer_activations,
@@ -85,7 +88,7 @@ from .tracing import (
     trace_torchtitan_module_dryrun,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "ALL_STRATEGIES",
@@ -108,6 +111,7 @@ __all__ = [
     "MediaTierEvaluation",
     "MegatronAnalyzer",
     "ModelConfig",
+    "PanoramaPoint",
     "RooflineOpCostModel",
     "SavedActivationRecord",
     "StrategyComparisonReport",
@@ -135,7 +139,9 @@ __all__ = [
     "evaluate_ddr_requirements",
     "evaluate_media_matrix",
     "evaluate_strategy_tco",
+    "export_panorama_json",
     "fake_distributed_world",
+    "generate_panorama_dataset",
     "get_analyzer",
     "get_default_cost_config",
     "get_hardware_presets",

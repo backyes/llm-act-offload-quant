@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-act-offload-quant"
-version = "1.2.0"
+version = "1.3.0"
 description = "Quantitative modeling, single-machine TorchTitan dry-run tracing, and TCO/DDR sizing engine for LLM activation offloading vs. activation recomputation across FSDP/TorchTitan, Megatron-LM, and DeepSpeed."
 readme = "README.md"
 requires-python = ">=3.11"

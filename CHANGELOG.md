@@ -2,6 +2,20 @@
 
 All notable changes to `llm-act-offload-quant` will be documented in this file.
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **Multi-Precision GPU Compute × Activation Offload Matrix**:
+  - Explicit per-precision GPU Tensor Core specs (`gpu_bf16_tflops`, `gpu_fp8_tflops`, `gpu_fp4_tflops`) across H100, H200, B200, GB200, plus a reference `custom_4000t_pcie6_mrdimm` (2000T BF16 / 4000T FP8 / 8000T FP4) accelerator preset.
+  - Orthogonal `--compute-dtype {bf16,fp8,fp4}` and `--act-dtype {bf16,fp8,fp4}` / `ddr_offload_fp4` support.
+- **Granular Read/Write I/O Telemetry**:
+  - Time-averaged sustained write & read data rates (`avg_write_gb_s_per_gpu`, `avg_read_gb_s_per_gpu`, `node_write_bw_sustained_gb_s`, `avg_read_gb_s_per_node`).
+  - Per-write & per-read transfer payload sizes (`write_size_per_layer_mb`, `read_size_per_layer_mb`, `avg_write_size_per_tensor_mb`, `writes_per_sec_per_gpu`).
+  - Explicit Read vs. Write peak burst bandwidth & utilization separation (`write_bw_utilization_pct`, `read_bw_utilization_pct`).
+- **Panoramic Benchmark & InferenceX-Style Interactive Dashboard**:
+  - `evaluation/panorama.py` & `act-offload-quant panorama` subcommand generating 1,008 multi-axis Pareto benchmark points (`docs/dashboard/panorama_data.json`).
+  - Interactive InferenceX-style dashboard (`docs/dashboard/offload_panorama_dashboard.html`) with live custom GPU spec assumptions, Pareto Frontier curves, Read vs. Write BW bar charts, Compute×Activation precision cross-matrix, and CSV export.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

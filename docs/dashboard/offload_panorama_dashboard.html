@@ -1,0 +1,1151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OffloadX Panorama — 大模型激活卸载全景性能与精度分析</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .pill-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .pill-idle {
+      background: var(--card);
+      color: var(--muted-foreground);
+      border-color: var(--border);
+    }
+    .pill-idle:hover {
+      color: var(--foreground);
+      border-color: var(--primary);
+    }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-[1440px] mx-auto px-3 sm:px-5 py-4 space-y-4">
+
+    <!-- Top Header (InferenceX Style) -->
+    <header class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div class="space-y-1 min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold tracking-wide bg-[var(--primary)] text-[var(--primary-foreground)]">OffloadX · Panorama</span>
+          <h1 class="text-base sm:text-lg font-bold tracking-tight">大模型激活卸载 (HBM → DDR) 全景性能与精度分析</h1>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)]">
+          类 InferenceX 多维 Pareto 前沿视角 · 支持 Kimi-K3 / DeepSeek-V4(Pro/Flash) / GLM-5.3/5.4 · 显式区分读写带宽、每秒平均写数据量、单次写大小与计算/激活精度组合
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <button id="toggleCustomBtn" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition cursor-pointer">
+          ⚙ 自定义 GPU 算力假设
+        </button>
+        <button id="exportCsvBtn" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--card)] hover:border-[var(--primary)] transition cursor-pointer">
+          ↓ 导出 CSV
+        </button>
+      </div>
+    </header>
+
+    <!-- Custom GPU Assumption Drawer (Collapsible) -->
+    <section id="customGpuPanel" class="hidden bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 sm:p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">假设自定义 GPU / 互连 / DDR 规格参数（实时联动 Pareto 前沿）</h2>
+        <button id="resetCustomBtn" class="text-xs text-[var(--link)] hover:underline cursor-pointer">重置默认 (2000T/4000T/8000T)</button>
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] block">BF16 算力 (TFLOPS)</span>
+          <input id="cBf16" type="number" value="2000" min="500" max="10000" step="100" class="w-full px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono tabular-nums" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] block">FP8 算力 (TFLOPS)</span>
+          <input id="cFp8" type="number" value="4000" min="1000" max="20000" step="200" class="w-full px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono tabular-nums" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] block">FP4 算力 (TFLOPS)</span>
+          <input id="cFp4" type="number" value="8000" min="2000" max="40000" step="500" class="w-full px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono tabular-nums" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] block">单卡 HBM (GB)</span>
+          <input id="cHbm" type="number" value="192" min="80" max="512" step="16" class="w-full px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono tabular-nums" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] block">单卡互联带宽 (GB/s)</span>
+          <input id="cPcie" type="number" value="105" min="25" max="450" step="5" class="w-full px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono tabular-nums" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] block">单路 DDR 通道 (MRDIMM)</span>
+          <input id="cCh" type="number" value="12" min="4" max="24" step="2" class="w-full px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono tabular-nums" />
+        </label>
+      </div>
+    </section>
+
+    <!-- InferenceX Filter Toolbar -->
+    <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5 text-xs">
+      <!-- Row 1: Model Pills & SeqLen -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <span class="text-[var(--muted-foreground)] font-medium shrink-0 mr-1">模型:</span>
+          <div id="modelPills" class="flex items-center gap-1.5"></div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="text-[var(--muted-foreground)]">序列长度:</span>
+          <select id="seqLenSelect" class="px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] font-mono text-xs">
+            <option value="8192">8K</option>
+            <option value="16384">16K</option>
+            <option value="32768" selected>32K</option>
+            <option value="65536">64K</option>
+            <option value="131072">128K</option>
+          </select>
+          <span class="text-[var(--muted-foreground)]">训练框架:</span>
+          <div id="fwPills" class="flex items-center gap-1"></div>
+        </div>
+      </div>
+
+      <!-- Row 2: GPU Hardware Toggles & Compute/Activation Precision Filters -->
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[var(--muted-foreground)] font-medium mr-1">GPU 规格:</span>
+          <div id="hwToggles" class="flex flex-wrap items-center gap-1.5"></div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="flex items-center gap-1">
+            <span class="text-[var(--muted-foreground)]">计算精度:</span>
+            <div id="compDtypePills" class="flex items-center gap-1"></div>
+          </div>
+          <div class="flex items-center gap-1">
+            <span class="text-[var(--muted-foreground)]">激活精度/策略:</span>
+            <div id="actDtypePills" class="flex items-center gap-1"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4 Executive KPI Readout Cards -->
+    <section id="kpiCards" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></section>
+
+    <!-- Main Chart Grid: Pareto Frontier (Left 7 cols) + Read/Write Asymmetry & Granularity (Right 5 cols) -->
+    <section class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+      <!-- Panel 1: InferenceX Signature Pareto Frontier -->
+      <div class="xl:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 sm:p-4 flex flex-col space-y-3 min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">全景 Pareto 前沿分析（硬件规格 × 计算精度 × 激活卸载精度）</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">虚线为可行解 Pareto 前沿 · 悬停数据点查看完整读写带宽、单次写大小与 TCO 拆解</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <label class="flex items-center gap-1 text-[var(--muted-foreground)]">
+              X轴:
+              <select id="xAxisSelect" class="px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)]">
+                <option value="cost_per_mtok" selected>单位成本 ($/MTok，越低越优)</option>
+                <option value="peak_write_bw_gpu">单卡峰值写带宽 Peak Write (GB/s)</option>
+                <option value="avg_write_gb_s_gpu">单卡每秒平均写数据量 Avg Write (GB/s)</option>
+                <option value="req_ddr_node_gb">单节点 DDR 存储容量 (GB)</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1 text-[var(--muted-foreground)]">
+              Y轴:
+              <select id="yAxisSelect" class="px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)]">
+                <option value="tokens_per_sec_per_gpu" selected>单卡吞吐 (Tokens/s/GPU)</option>
+                <option value="mfu_pct">有效算力利用率 MFU (%)</option>
+                <option value="speedup_vs_full_ac">相对 Full-AC 加速比 (x)</option>
+                <option value="tco_save_vs_full_ac_pct">相对 Full-AC 成本节省 (%)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="relative w-full">
+          <canvas id="paretoCanvas" class="w-full h-[380px] block rounded"></canvas>
+          <div id="tooltip" class="hidden pointer-events-none fixed z-50 max-w-xs bg-[var(--card)] border border-[var(--primary)] rounded-lg shadow-xl p-2.5 text-xs space-y-1"></div>
+        </div>
+
+        <!-- Legend Bar -->
+        <div id="paretoLegend" class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs text-[var(--muted-foreground)]"></div>
+      </div>
+
+      <!-- Panel 2: Read vs Write Bandwidth Separation & Per-Write Granularity -->
+      <div class="xl:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 sm:p-4 flex flex-col space-y-3 min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">读写带宽分离与单次写粒度透视</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">对比前向突发写 (D2H)、反向突发读 (H2D) 与整步每秒平均写数据量 (GB/s)</p>
+          </div>
+          <select id="rwHwSelect" class="px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] text-xs"></select>
+        </div>
+
+        <div class="relative w-full">
+          <canvas id="rwCanvas" class="w-full h-[270px] block rounded"></canvas>
+        </div>
+
+        <!-- Per-Write Size & Frequency Strip -->
+        <div id="granularityGrid" class="grid grid-cols-3 gap-2 pt-2 border-t border-[var(--border)] text-xs"></div>
+      </div>
+    </section>
+
+    <!-- Panel 3: Compute Precision x Activation Precision Cross-Matrix -->
+    <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 sm:p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold">计算精度 (Compute) × 激活精度 (Activation) 交叉效益矩阵</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">清晰揭示：高算力精度 (FP8/FP4) 压缩计算窗口推高写带宽需求，需与 FP8/FP4 激活压缩协同配对</p>
+        </div>
+        <span id="matrixHwBadge" class="text-xs font-mono px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)]"></span>
+      </div>
+      <div id="precisionMatrix" class="overflow-x-auto"></div>
+    </section>
+
+    <!-- Panel 4: Sortable Full Telemetry Table -->
+    <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 sm:p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold">全量量化指标明细表（点击列标题排序）</h2>
+        <span id="tableCount" class="text-xs text-[var(--muted-foreground)] font-mono"></span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs text-left border-collapse whitespace-nowrap">
+          <thead>
+            <tr id="tableHead" class="border-b border-[var(--border)] text-[var(--muted-foreground)]"></tr>
+          </thead>
+          <tbody id="tableBody" class="divide-y divide-[var(--border)] font-mono tabular-nums"></tbody>
+        </table>
+      </div>
+    </section>
+
+  </div>
+
+<script>
+// =========================================================================
+// 1. Calibrated Models, Hardware Specs & 1-to-1 Analytical Engine
+//    Matches src/llm_act_offload_quant/{modeling,distributed,evaluation}
+// =========================================================================
+const MODELS = {
+  deepseek_v4_pro: {
+    key: "deepseek_v4_pro", label: "DeepSeek-V4 Pro (1.6T/49B)", short: "DS-V4 Pro",
+    L: 61, h: 7168, dff: 3072, dffDense: 18432, nq: 128, nkv: 1, hd: 512, vocab: 129280,
+    attnType: "csa_hca_mqa", qLora: 1536, kvLora: 0, oLora: 1024, linRatio: 0, sparseWin: 2048,
+    isMoe: true, nExp: 384, topK: 6, moeFreq: 58/61, shExp: 1, hRouted: 7168, hcMult: 4, attnRes: 0, loopL: 0, loopIter: 1,
+    topo: { megatron: [4,4,2,32], fsdp: [4,1,2,32], deepspeed: [4,1,2,32] }
+  },
+  deepseek_v4_flash: {
+    key: "deepseek_v4_flash", label: "DeepSeek-V4 Flash (284B/13B)", short: "DS-V4 Flash",
+    L: 43, h: 4096, dff: 2048, dffDense: 10240, nq: 64, nkv: 1, hd: 512, vocab: 129280,
+    attnType: "csa_hca_mqa", qLora: 1024, kvLora: 0, oLora: 512, linRatio: 0, sparseWin: 2048,
+    isMoe: true, nExp: 256, topK: 6, moeFreq: 41/43, shExp: 1, hRouted: 4096, hcMult: 4, attnRes: 0, loopL: 0, loopIter: 1,
+    topo: { megatron: [2,2,2,8], fsdp: [2,1,2,8], deepspeed: [2,1,2,8] }
+  },
+  deepseek_v4: {
+    key: "deepseek_v4", label: "DeepSeek-V4 (552B/18B)", short: "DS-V4 Mid",
+    L: 48, h: 5120, dff: 1792, dffDense: 12288, nq: 96, nkv: 1, hd: 512, vocab: 129280,
+    attnType: "csa_hca_mqa", qLora: 1280, kvLora: 0, oLora: 768, linRatio: 0, sparseWin: 2048,
+    isMoe: true, nExp: 384, topK: 6, moeFreq: 46/48, shExp: 1, hRouted: 5120, hcMult: 4, attnRes: 0, loopL: 0, loopIter: 1,
+    topo: { megatron: [4,4,2,16], fsdp: [2,1,2,16], deepspeed: [2,1,2,16] }
+  },
+  kimi_k3: {
+    key: "kimi_k3", label: "Kimi-K3 (2.8T/104B)", short: "Kimi-K3",
+    L: 93, h: 7168, dff: 3072, dffDense: 33792, nq: 96, nkv: 96, hd: 128, vocab: 163840,
+    attnType: "hybrid_kda_mla", qLora: 1536, kvLora: 512, oLora: 0, linRatio: 69/93, sparseWin: 2048,
+    isMoe: true, nExp: 896, topK: 16, moeFreq: 92/93, shExp: 2, hRouted: 3584, hcMult: 1, attnRes: 12, loopL: 0, loopIter: 1,
+    topo: { megatron: [4,8,2,32], fsdp: [4,1,2,32], deepspeed: [4,1,2,32] }
+  },
+  glm_54: {
+    key: "glm_54", label: "GLM-5.4 (753B Loop-106L)", short: "GLM-5.4 Loop",
+    L: 78, h: 6144, dff: 2048, dffDense: 12288, nq: 64, nkv: 64, hd: 128, vocab: 154880,
+    attnType: "mla_dsa", qLora: 1536, kvLora: 512, oLora: 0, linRatio: 0, sparseWin: 2048,
+    isMoe: true, nExp: 256, topK: 8, moeFreq: 75/78, shExp: 1, hRouted: 6144, hcMult: 1, attnRes: 0, loopL: 28, loopIter: 2,
+    topo: { megatron: [4,4,2,16], fsdp: [2,1,2,16], deepspeed: [2,1,2,16] }
+  },
+  glm_53: {
+    key: "glm_53", label: "GLM-5.3 (753B/40B)", short: "GLM-5.3",
+    L: 78, h: 6144, dff: 2048, dffDense: 12288, nq: 64, nkv: 64, hd: 128, vocab: 154880,
+    attnType: "mla_dsa", qLora: 1536, kvLora: 512, oLora: 0, linRatio: 0, sparseWin: 2048,
+    isMoe: true, nExp: 256, topK: 8, moeFreq: 75/78, shExp: 1, hRouted: 6144, hcMult: 1, attnRes: 0, loopL: 0, loopIter: 1,
+    topo: { megatron: [4,4,2,16], fsdp: [2,1,2,16], deepspeed: [2,1,2,16] }
+  }
+};
+
+function getHardwareCatalog() {
+  const cBf16 = Math.max(200, Number(document.getElementById("cBf16").value) || 2000);
+  const cFp8 = Math.max(400, Number(document.getElementById("cFp8").value) || 4000);
+  const cFp4 = Math.max(800, Number(document.getElementById("cFp4").value) || 8000);
+  const cHbm = Math.max(80, Number(document.getElementById("cHbm").value) || 192);
+  const cPcie = Math.max(20, Number(document.getElementById("cPcie").value) || 105);
+  const cCh = Math.max(4, Number(document.getElementById("cCh").value) || 12);
+  return {
+    h200_pcie5_ddr5_6400: {
+      key: "h200_pcie5_ddr5_6400", short: "H200 · PCIe5 · DDR5-6400", colorToken: "--chart-1",
+      hbm: 141, bf16: 989, fp8: 1979, fp4: null, eff: 0.48, pcie: 54, intra: 450, inter: 50,
+      socks: 2, ch: 12, mts: 6400, wEff: 0.66, rEff: 0.79, capNode: 2048, ddrPrice: 9.5, icUp: 0, gpuHr: 3.40, dimmW: 11.0
+    },
+    custom_4000t_pcie6_mrdimm: {
+      key: "custom_4000t_pcie6_mrdimm", short: `Custom XPU (${Math.round(cBf16)}T/${Math.round(cFp8)}T/${Math.round(cFp4)}T)`, colorToken: "--chart-4",
+      hbm: cHbm, bf16: cBf16, fp8: cFp8, fp4: cFp4, eff: 0.48, pcie: cPcie, intra: 800, inter: 100,
+      socks: 2, ch: cCh, mts: 8800, wEff: 0.68, rEff: 0.80, capNode: 3072, ddrPrice: 13.0, icUp: 4000, gpuHr: 4.40, dimmW: 13.5
+    },
+    b200_pcie6_mrdimm8800: {
+      key: "b200_pcie6_mrdimm8800", short: "B200 · PCIe6 · MRDIMM-8800", colorToken: "--chart-2",
+      hbm: 192, bf16: 2250, fp8: 4500, fp4: 9000, eff: 0.46, pcie: 105, intra: 900, inter: 100,
+      socks: 2, ch: 12, mts: 8800, wEff: 0.68, rEff: 0.80, capNode: 3072, ddrPrice: 13.5, icUp: 4500, gpuHr: 4.80, dimmW: 14.0
+    },
+    gb200_nvl_c2c_lpddr5x: {
+      key: "gb200_nvl_c2c_lpddr5x", short: "GB200 · NVLink-C2C · LPDDR5X", colorToken: "--chart-3",
+      hbm: 192, bf16: 2500, fp8: 5000, fp4: 10000, eff: 0.47, pcie: 420, intra: 900, inter: 100,
+      socks: 4, ch: 8, mts: 8533, wEff: 0.78, rEff: 0.85, capNode: 3840, ddrPrice: 16.0, icUp: 8000, gpuHr: 5.40, dimmW: 6.5
+    }
+  };
+}
+
+const RECIPES = [
+  { strat: "full_ac", comp: "bf16", act: "ac", label: "BF16 Comp · Full-AC" },
+  { strat: "full_ac", comp: "fp8",  act: "ac", label: "FP8 Comp · Full-AC" },
+  { strat: "full_ac", comp: "fp4",  act: "ac", label: "FP4 Comp · Full-AC" },
+  { strat: "selective_ac", comp: "bf16", act: "ac", label: "BF16 Comp · Sel-AC" },
+  { strat: "selective_ac", comp: "fp8",  act: "ac", label: "FP8 Comp · Sel-AC" },
+  { strat: "ddr_offload_bf16", comp: "bf16", act: "bf16", label: "BF16 Comp · BF16 Offload" },
+  { strat: "ddr_offload_fp8",  comp: "bf16", act: "fp8",  label: "BF16 Comp · FP8 Offload" },
+  { strat: "ddr_offload_fp4",  comp: "bf16", act: "fp4",  label: "BF16 Comp · FP4 Offload" },
+  { strat: "ddr_offload_bf16", comp: "fp8",  act: "bf16", label: "FP8 Comp · BF16 Offload" },
+  { strat: "ddr_offload_fp8",  comp: "fp8",  act: "fp8",  label: "FP8 Comp · FP8 Offload" },
+  { strat: "ddr_offload_fp4",  comp: "fp8",  act: "fp4",  label: "FP8 Comp · FP4 Offload" },
+  { strat: "ddr_offload_fp8",  comp: "fp4",  act: "fp8",  label: "FP4 Comp · FP8 Offload" },
+  { strat: "ddr_offload_fp4",  comp: "fp4",  act: "fp4",  label: "FP4 Comp · FP4 Offload" },
+  { strat: "hybrid_sac_offload", comp: "fp8", act: "fp8", label: "FP8 Comp · Hybrid SAC+FP8" },
+  { strat: "hybrid_sac_offload", comp: "fp4", act: "fp4", label: "FP4 Comp · Hybrid SAC+FP4" },
+];
+
+const TIERS = [256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
+function snapDDR(gb) {
+  for (const t of TIERS) if (gb <= t) return t;
+  return Math.ceil(gb / 4096) * 4096;
+}
+
+function evalPoint(m, hw, fw, recipe, seqLen) {
+  if (recipe.comp === "fp4" && !hw.fp4) return null;
+  const [tp, pp, cp, ep] = m.topo[fw];
+  const totalGpus = 256, gpusPerNode = 8, numNodes = 32;
+  const dp = Math.floor(totalGpus / (tp * pp * cp));
+  const mbs = 1, gbs = 1024;
+  const gradAccum = Math.max(1, Math.ceil(gbs / (mbs * dp)));
+  const effL = m.L + (m.loopL > 0 ? m.loopL * (m.loopIter - 1) : 0);
+  const h = m.h, hkv = m.nkv * m.hd, qDim = m.nq * m.hd;
+
+  // Attention params
+  let attnP = 0;
+  if (m.attnType === "csa_hca_mqa") {
+    attnP = h*m.qLora + m.qLora*qDim + 2*h*hkv + h*128 + qDim*m.oLora + m.oLora*h + (m.hcMult*m.hcMult + 2*m.hcMult)*h + 2*h;
+  } else if (m.attnType === "mla_dsa") {
+    attnP = h*m.qLora + m.qLora*qDim + h*(m.kvLora+64) + m.kvLora*(qDim*2) + qDim*h + 2*h;
+  } else if (m.attnType === "hybrid_kda_mla") {
+    const kdaP = 4*h*qDim + h*m.nq + qDim*h + 4*qDim;
+    const mlaP = h*m.qLora + m.qLora*(m.nq*(m.hd+64)) + h*(m.kvLora+64) + m.kvLora*(qDim*2) + 2*qDim*h;
+    attnP = m.linRatio*kdaP + (1-m.linRatio)*mlaP + 2*h;
+  } else {
+    attnP = 2*h*qDim + 2*h*hkv + 2*h;
+  }
+
+  const denseFFN = 3*h*m.dffDense;
+  const latProj = m.hRouted !== h ? 2*h*m.hRouted : 0;
+  const rExpP = 3*m.hRouted*m.dff, sExpP = 3*h*m.dff;
+  const moeLP = attnP + h*m.nExp + latProj + m.nExp*rExpP + m.shExp*sExpP;
+  const actMoeLP = attnP + h*m.nExp + latProj + m.topK*rExpP + m.shExp*sExpP;
+  const nMoe = Math.round(m.L * m.moeFreq), nDense = m.L - nMoe;
+  const embedP = m.vocab * h * 2 + h;
+  const totalP = nDense*(attnP+denseFFN) + nMoe*moeLP + embedP;
+
+  // Per-layer activations (BF16 base)
+  const sLoc = seqLen / cp, dt = 2;
+  const normRes = (2*m.hcMult + 2) * mbs * sLoc * h * dt / tp;
+  const attnResB = m.attnRes > 0 ? 1.5 * mbs * sLoc * h * dt / tp : 0;
+  let attnAct = 0;
+  if (m.attnType === "csa_hca_mqa") {
+    attnAct = (2*qDim/tp + (m.qLora+m.oLora)/tp)*mbs*sLoc*dt + 2*hkv*mbs*sLoc*dt + mbs*sLoc*m.nq*4/tp;
+  } else if (m.attnType === "mla_dsa") {
+    attnAct = (m.qLora+m.kvLora+64)*mbs*sLoc*dt/tp + 2*qDim*mbs*sLoc*dt/tp + mbs*sLoc*m.nq*4/tp;
+  } else {
+    const kdaA = 4.5*qDim*mbs*sLoc*dt/tp;
+    const mlaA = (m.qLora+m.kvLora+64)*mbs*sLoc*dt/tp + 3*qDim*mbs*sLoc*dt/tp + mbs*sLoc*m.nq*4/tp;
+    attnAct = m.linRatio*kdaA + (1-m.linRatio)*mlaA;
+  }
+  const singleMlpA = 3*mbs*sLoc*m.dff*dt/tp;
+  const moeMlpA = singleMlpA*(m.topK + m.shExp);
+  const denseMlpA = 3*mbs*sLoc*m.dffDense*dt/tp;
+  const mlpAct = (1-m.moeFreq)*denseMlpA + m.moeFreq*moeMlpA;
+  const moeRouteA = m.moeFreq*(mbs*sLoc*m.topK*m.hRouted*dt/tp + (m.hRouted!==h ? 2*mbs*sLoc*m.hRouted*dt/tp : 0) + mbs*sLoc*m.nExp*4/tp);
+  const totalLayerAct = normRes + attnResB + attnAct + mlpAct + moeRouteA;
+
+  // Strategy projection
+  const offEnabled = recipe.strat.startsWith("ddr_offload") || recipe.strat === "hybrid_sac_offload";
+  let savedAfterRecomp = totalLayerAct, recompRatio = 0, quantOv = 0;
+  if (recipe.strat === "full_ac") {
+    savedAfterRecomp = m.hcMult * mbs * sLoc * h * dt / tp;
+    recompRatio = 0.50;
+  } else if (recipe.strat === "selective_ac" || recipe.strat === "hybrid_sac_offload") {
+    savedAfterRecomp = normRes + attnResB + 0.30*attnAct + 0.45*mlpAct + 0.50*moeRouteA;
+    recompRatio = 0.16;
+  }
+  const actBytes = recipe.act === "fp4" ? 0.5 : (recipe.act === "fp8" ? 1.0 : 2.0);
+  let offloadBytes = 0, hbmRetained = savedAfterRecomp;
+  if (offEnabled) {
+    const rawOff = savedAfterRecomp * 0.98;
+    hbmRetained = savedAfterRecomp - rawOff;
+    offloadBytes = rawOff * (actBytes / 2.0);
+    quantOv = actBytes <= 0.6 ? 0.045 : (actBytes < 2.0 ? 0.025 : 0.0);
+  }
+
+  // FLOPs & Compute Window
+  const avgActiveFFN = (1-m.moeFreq)*denseFFN + m.moeFreq*(latProj + m.topK*rExpP + m.shExp*sExpP);
+  const gemmFwd = 2 * (mbs*seqLen) * (attnP + avgActiveFFN);
+  let attnFwd = 0;
+  if (m.attnType === "csa_hca_mqa" || m.attnType === "mla_dsa") {
+    attnFwd = 2 * mbs * seqLen * Math.min(seqLen, m.sparseWin*2) * qDim;
+  } else {
+    attnFwd = m.linRatio*(4*mbs*seqLen*m.nq*m.hd*m.hd) + (1-m.linRatio)*(2*mbs*seqLen*seqLen*qDim);
+  }
+  const rankFwdFlops = (gemmFwd + attnFwd) / (tp * cp);
+  const rankBwdFlops = (2*gemmFwd + 2.5*attnFwd) / (tp * cp);
+
+  const peakTflops = recipe.comp === "fp4" ? hw.fp4 : (recipe.comp === "fp8" ? hw.fp8 : hw.bf16);
+  const precEffScale = recipe.comp === "fp4" ? 0.80 : (recipe.comp === "fp8" ? 0.90 : 1.0);
+  const achievedFlopsS = peakTflops * hw.eff * precEffScale * 1e12;
+  const fwdCompMs = (rankFwdFlops * (1 + quantOv) / achievedFlopsS) * 1000;
+  const bwdCompMs = (rankBwdFlops * (1 + recompRatio + quantOv) / achievedFlopsS) * 1000;
+
+  // Comm overhead
+  const linkBw = (g) => g <= gpusPerNode ? hw.intra * 0.80 : hw.inter * 0.85;
+  let fwdComm = 0, bwdComm = 0;
+  if (tp > 1) {
+    const tMs = (4*((tp-1)/tp)*mbs*sLoc*h*dt / (linkBw(tp)*1e9))*1000;
+    fwdComm += tMs*0.35; bwdComm += tMs*0.35;
+  }
+  if (cp > 1) {
+    if (fw === "deepspeed") {
+      const tMs = ((2*qDim+2*hkv)*mbs*sLoc*dt*((cp-1)/cp)/tp / (linkBw(cp)*1e9))*1000;
+      fwdComm += tMs*0.65; bwdComm += tMs*0.65;
+    } else {
+      const kvC = m.kvLora > 0 ? m.kvLora : hkv;
+      const tMs = (2*mbs*sLoc*kvC*dt*(cp-1)/tp / (linkBw(cp)*1e9))*1000;
+      fwdComm += tMs*0.15; bwdComm += tMs*0.20;
+    }
+  }
+  if (ep > 1) {
+    const tMs = (2*mbs*sLoc*m.topK*m.hRouted*dt*((ep-1)/ep)*m.moeFreq / (linkBw(ep)*1e9))*1000;
+    fwdComm += tMs*0.45; bwdComm += tMs*0.45;
+  }
+
+  // Sharded weights & FSDP/ZeRO-3 AllGather
+  const expPTotal = nMoe * m.nExp * rExpP;
+  const rankBaseP = ((totalP - expPTotal)/(tp*pp)) + (expPTotal/(tp*pp*ep));
+  const avgLayerPTp = (totalP - embedP) / (m.L * tp * ep);
+  const layerParamB = avgLayerPTp * 2;
+  let hbmStaticGb = 0, inflight = 1, ppBubble = 0;
+  if (fw === "megatron") {
+    const optDiv = Math.max(1, Math.floor(dp / ep));
+    hbmStaticGb = (rankBaseP*2 + rankBaseP*4 + rankBaseP*12/optDiv) / (1024**3) + 4.5;
+    inflight = pp > 1 ? Math.min(gradAccum, pp) : 1;
+    ppBubble = pp > 1 ? (pp - 1)/(gradAccum + pp - 1) : 0;
+  } else {
+    const agBw = dp <= gpusPerNode ? hw.intra*0.78 : hw.inter*0.80;
+    const agMs = (layerParamB*((dp-1)/dp) / (agBw*1e9))*1000;
+    fwdComm += agMs*0.25; bwdComm += 2*agMs*0.25;
+    hbmStaticGb = (rankBaseP*16/dp + 2*layerParamB) / (1024**3) + 2.7;
+  }
+
+  const effLRank = effL / pp;
+  const fwdWin = fwdCompMs + fwdComm, bwdWin = bwdCompMs + bwdComm;
+  const stagingB = offEnabled ? Math.min(2, effLRank) * offloadBytes : 0;
+  const hbmActGb = (effLRank * inflight * hbmRetained + stagingB) / (1024**3);
+  const hbmPeakGb = hbmStaticGb + hbmActGb;
+  const hbmNoOptGb = hbmStaticGb + (effLRank * inflight * totalLayerAct)/(1024**3);
+
+  const ddrNetGpuGb = offEnabled ? (effLRank * inflight * offloadBytes)/(1024**3) : 0;
+  const reqDdrGpuGb = ddrNetGpuGb * 1.25;
+  const reqDdrNodeGb = reqDdrGpuGb * gpusPerNode + 64;
+  const recNodeDdr = snapDDR(reqDdrNodeGb);
+
+  // Read vs Write BW
+  const layerOffGb = offloadBytes / 1e9;
+  const peakWriteGpu = offEnabled ? layerOffGb / Math.max(fwdWin*0.85/1000, 1e-6) : 0;
+  const peakReadGpu = offEnabled ? layerOffGb / Math.max(bwdWin*0.85/1000, 1e-6) : 0;
+  const nodePeakDdr = hw.socks * hw.ch * hw.mts * 8 / 1000;
+  const availWriteGpu = Math.min(hw.pcie, (nodePeakDdr * hw.wEff)/gpusPerNode);
+  const availReadGpu = Math.min(hw.pcie, (nodePeakDdr * hw.rEff)/gpusPerNode);
+
+  let fwdStall = 0, bwdStall = 0, totalDmaMs = 0, exposedStallMs = 0;
+  if (offEnabled && layerOffGb > 0) {
+    const fDma = (layerOffGb / availWriteGpu)*1000 + 0.04;
+    const bDma = (layerOffGb / availReadGpu)*1000 + 0.04;
+    fwdStall = Math.max(0, fDma - fwdWin*0.85);
+    bwdStall = Math.max(0, bDma - bwdWin*0.85);
+    totalDmaMs = (fDma + bDma) * effLRank * gradAccum;
+    exposedStallMs = (fwdStall + bwdStall) * effLRank * gradAccum;
+  }
+
+  const baseStepMs = (effLRank * (fwdWin + bwdWin) * gradAccum) / Math.max(1 - ppBubble, 0.05);
+  const finalStepMs = baseStepMs + exposedStallMs;
+  const stepS = finalStepMs / 1000;
+  const overlapPct = totalDmaMs > 0 ? Math.max(0, Math.min(100, (1 - exposedStallMs/totalDmaMs)*100)) : 100;
+  const slowdownPct = (exposedStallMs / Math.max(baseStepMs, 1e-6)) * 100;
+
+  // Sustained Average Write & Read Rate (GB/s) + Per-Write Size (MB)
+  const avgWriteGpu = offEnabled ? (layerOffGb * effLRank * gradAccum) / stepS : 0;
+  const avgReadGpu = avgWriteGpu;
+  const avgWriteNode = avgWriteGpu * gpusPerNode;
+  const writeSizeLayerMb = offEnabled ? offloadBytes / 1e6 : 0;
+  const avgWriteTensorMb = writeSizeLayerMb / 12.0;
+  const writesPerSecGpu = offEnabled ? (effLRank * gradAccum) / stepS : 0;
+  const nodeTbwDay = (avgWriteNode * 86400) / 1000;
+
+  // Throughput, MFU, TCO (15T tokens)
+  const tputCluster = (gbs * seqLen) / stepS;
+  const tputGpu = tputCluster / totalGpus;
+  const usefulFlops = (rankFwdFlops + rankBwdFlops) * effLRank * gradAccum * totalGpus;
+  const mfuPct = (usefulFlops / (stepS * peakTflops * 1e12 * totalGpus)) * 100;
+
+  const trainHrs = (15e12 / tputCluster) / 3600;
+  const gpuCost = totalGpus * trainHrs * hw.gpuHr;
+  const incrDdr = offEnabled ? Math.max(0, recNodeDdr - 1024) : 0;
+  const incrDimms = incrDdr > 0 ? Math.ceil(incrDdr / 128) : 0;
+  const amortFrac = trainHrs / (3*365*24*0.85);
+  const ddrCapex = incrDdr * hw.ddrPrice * numNodes * amortFrac;
+  const icCapex = offEnabled ? hw.icUp * numNodes * amortFrac : 0;
+  const pwrOpex = offEnabled ? ((incrDimms*hw.dimmW + 24*2.5)*numNodes*1.25/1000)*trainHrs*0.085 : 0;
+  const rasCost = (offEnabled && incrDdr > 0) ? gpuCost * ((incrDdr*numNodes)/(1024*1024)*0.15/100) : 0;
+  const stallCost = gpuCost * (exposedStallMs / finalStepMs);
+  const totalIncr = ddrCapex + icCapex + pwrOpex + rasCost;
+  const totalTco = gpuCost + totalIncr;
+
+  const feasible = hbmPeakGb <= hw.hbm;
+  let bn = "COMPUTE_BOUND_OK";
+  if (!feasible) bn = "HBM_OOM";
+  else if (fwdStall > 0.01 || bwdStall > 0.01) bn = hw.pcie < (nodePeakDdr*hw.wEff/gpusPerNode) ? "PCIE_BOUND" : "DDR_WR_BOUND";
+
+  return {
+    model_key: m.key, model_label: m.label, hw_key: hw.key, hw_short: hw.short, colorToken: hw.colorToken,
+    framework: fw, strategy: recipe.strat, compute_dtype: recipe.comp, activation_dtype: recipe.act, recipe_label: recipe.label,
+    gpu_peak_tflops: peakTflops, gpu_hbm_gb: hw.hbm, feasible, hbm_peak_gb: hbmPeakGb, hbm_saved_gb: Math.max(0, hbmNoOptGb - hbmPeakGb),
+    req_ddr_gpu_gb: reqDdrGpuGb, req_ddr_node_gb: reqDdrNodeGb, rec_node_ddr_gb: recNodeDdr,
+    peak_write_bw_gpu: peakWriteGpu, peak_read_bw_gpu: peakReadGpu,
+    avail_write_bw_gpu: availWriteGpu, avail_read_bw_gpu: availReadGpu,
+    avg_write_gb_s_gpu: avgWriteGpu, avg_read_gb_s_gpu: avgReadGpu, avg_write_gb_s_node: avgWriteNode,
+    write_size_layer_mb: writeSizeLayerMb, avg_write_tensor_mb: avgWriteTensorMb, writes_per_sec_gpu: writesPerSecGpu,
+    rw_asymmetry: peakReadGpu > 0 ? peakWriteGpu / peakReadGpu : 0,
+    write_bw_util_pct: offEnabled ? (peakWriteGpu / availWriteGpu)*100 : 0,
+    read_bw_util_pct: offEnabled ? (peakReadGpu / availReadGpu)*100 : 0,
+    node_tbw_day: nodeTbwDay, bottleneck: bn, overlap_pct: overlapPct, slowdown_pct: slowdownPct,
+    mfu_pct: mfuPct, tokens_per_sec_per_gpu: tputGpu, training_days: trainHrs/24,
+    ddr_capex_k: ddrCapex/1e3, power_opex_k: pwrOpex/1e3, stall_cost_k: stallCost/1e3, total_incr_k: totalIncr/1e3,
+    total_tco_m: totalTco/1e6, cost_per_mtok: totalTco / 15e6,
+    speedup_vs_full_ac: 1.0, tco_save_vs_full_ac_pct: 0.0, is_pareto: false
+  };
+}
+
+// =========================================================================
+// 2. Dashboard State & Interactive Controls
+// =========================================================================
+const state = {
+  model: "deepseek_v4_pro",
+  fw: "megatron",
+  seqLen: 32768,
+  activeHws: new Set(["h200_pcie5_ddr5_6400", "custom_4000t_pcie6_mrdimm", "b200_pcie6_mrdimm8800", "gb200_nvl_c2c_lpddr5x"]),
+  compFilter: "all",
+  actFilter: "all",
+  xAxis: "cost_per_mtok",
+  yAxis: "tokens_per_sec_per_gpu",
+  rwHw: "b200_pcie6_mrdimm8800",
+  sortCol: "cost_per_mtok",
+  sortAsc: true,
+  currentPoints: [],
+  canvasDots: []
+};
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#6366f1";
+}
+
+function buildControls() {
+  // Model pills
+  const mp = document.getElementById("modelPills");
+  mp.innerHTML = "";
+  Object.values(MODELS).forEach(m => {
+    const b = document.createElement("button");
+    b.className = `px-2.5 py-1 rounded border cursor-pointer transition whitespace-nowrap ${state.model === m.key ? "pill-active font-semibold" : "pill-idle"}`;
+    b.textContent = m.short;
+    b.onclick = () => { state.model = m.key; renderAll(); };
+    mp.appendChild(b);
+  });
+
+  // Framework pills
+  const fp = document.getElementById("fwPills");
+  fp.innerHTML = "";
+  [["megatron", "Megatron-LM"], ["fsdp", "FSDP/TorchTitan"], ["deepspeed", "DeepSpeed"]].forEach(([k, lbl]) => {
+    const b = document.createElement("button");
+    b.className = `px-2 py-1 rounded border cursor-pointer transition ${state.fw === k ? "pill-active font-semibold" : "pill-idle"}`;
+    b.textContent = lbl;
+    b.onclick = () => { state.fw = k; renderAll(); };
+    fp.appendChild(b);
+  });
+
+  // HW multi-toggles
+  const hwCat = getHardwareCatalog();
+  const ht = document.getElementById("hwToggles");
+  ht.innerHTML = "";
+  Object.values(hwCat).forEach(h => {
+    const on = state.activeHws.has(h.key);
+    const b = document.createElement("button");
+    b.className = `px-2 py-1 rounded border cursor-pointer transition flex items-center gap-1.5 ${on ? "bg-[var(--background)] border-[var(--primary)] text-[var(--foreground)] font-medium" : "pill-idle opacity-60"}`;
+    b.innerHTML = `<span class="w-2.5 h-2.5 rounded-full inline-block" style="background:var(${h.colorToken})"></span><span>${h.short}</span>`;
+    b.onclick = () => {
+      if (state.activeHws.has(h.key) && state.activeHws.size > 1) state.activeHws.delete(h.key);
+      else state.activeHws.add(h.key);
+      renderAll();
+    };
+    ht.appendChild(b);
+  });
+
+  // R/W panel HW dropdown
+  const rwSel = document.getElementById("rwHwSelect");
+  rwSel.innerHTML = "";
+  Object.values(hwCat).forEach(h => {
+    const opt = document.createElement("option");
+    opt.value = h.key; opt.textContent = h.short;
+    if (h.key === state.rwHw) opt.selected = true;
+    rwSel.appendChild(opt);
+  });
+
+  // Compute precision pills
+  const cp = document.getElementById("compDtypePills");
+  cp.innerHTML = "";
+  [["all","全部"],["bf16","BF16"],["fp8","FP8"],["fp4","FP4"]].forEach(([k, lbl]) => {
+    const b = document.createElement("button");
+    b.className = `px-2 py-0.5 rounded border cursor-pointer ${state.compFilter === k ? "pill-active font-semibold" : "pill-idle"}`;
+    b.textContent = lbl;
+    b.onclick = () => { state.compFilter = k; renderAll(); };
+    cp.appendChild(b);
+  });
+
+  // Activation precision pills
+  const ap = document.getElementById("actDtypePills");
+  ap.innerHTML = "";
+  [["all","全部"],["bf16","BF16卸载"],["fp8","FP8卸载"],["fp4","FP4卸载"],["ac","重计算AC"]].forEach(([k, lbl]) => {
+    const b = document.createElement("button");
+    b.className = `px-2 py-0.5 rounded border cursor-pointer ${state.actFilter === k ? "pill-active font-semibold" : "pill-idle"}`;
+    b.textContent = lbl;
+    b.onclick = () => { state.actFilter = k; renderAll(); };
+    ap.appendChild(b);
+  });
+}
+
+function computeFilteredDataset() {
+  const m = MODELS[state.model];
+  const hwCat = getHardwareCatalog();
+  const allPts = [];
+
+  Object.values(hwCat).forEach(hw => {
+    const facByComp = {};
+    const hwPts = [];
+    RECIPES.forEach(r => {
+      const pt = evalPoint(m, hw, state.fw, r, state.seqLen);
+      if (!pt) return;
+      if (r.strat === "full_ac") facByComp[r.comp] = pt;
+      hwPts.push(pt);
+    });
+    hwPts.forEach(pt => {
+      const ref = facByComp[pt.compute_dtype];
+      if (ref) {
+        pt.speedup_vs_full_ac = pt.tokens_per_sec_per_gpu / Math.max(ref.tokens_per_sec_per_gpu, 1e-6);
+        pt.tco_save_vs_full_ac_pct = ((ref.total_tco_m - pt.total_tco_m) / Math.max(ref.total_tco_m, 1e-6)) * 100;
+      }
+      allPts.push(pt);
+    });
+  });
+
+  // Filter for main chart & table
+  const filtered = allPts.filter(p =>
+    state.activeHws.has(p.hw_key) &&
+    (state.compFilter === "all" || p.compute_dtype === state.compFilter) &&
+    (state.actFilter === "all" || p.activation_dtype === state.actFilter)
+  );
+
+  // Compute global Pareto frontier on filtered feasible points (minimize cost, maximize tput)
+  const feas = filtered.filter(p => p.feasible).sort((a,b) => a.cost_per_mtok - b.cost_per_mtok || b.tokens_per_sec_per_gpu - a.tokens_per_sec_per_gpu);
+  let bestY = -1;
+  feas.forEach(p => {
+    if (p.tokens_per_sec_per_gpu > bestY) { p.is_pareto = true; bestY = p.tokens_per_sec_per_gpu; }
+  });
+
+  state.allModelPoints = allPts;
+  state.currentPoints = filtered;
+}
+
+function renderKPIs() {
+  const feas = state.currentPoints.filter(p => p.feasible);
+  const offFeas = feas.filter(p => p.activation_dtype !== "ac");
+  const bestTco = feas.length ? feas.reduce((a,b) => a.cost_per_mtok < b.cost_per_mtok ? a : b) : null;
+  const bestTput = feas.length ? feas.reduce((a,b) => a.tokens_per_sec_per_gpu > b.tokens_per_sec_per_gpu ? a : b) : null;
+  const refOff = offFeas.length ? offFeas.reduce((a,b) => a.cost_per_mtok < b.cost_per_mtok ? a : b) : bestTco;
+
+  const cards = [
+    {
+      title: "最优单位成本配置 (Best $/MTok)",
+      val: bestTco ? `$${bestTco.cost_per_mtok.toFixed(3)} / MTok` : "N/A",
+      sub: bestTco ? `${bestTco.hw_short.split("·")[0]} · ${bestTco.recipe_label} (${bestTco.tco_save_vs_full_ac_pct >= 0 ? "-" : "+"}${Math.abs(bestTco.tco_save_vs_full_ac_pct).toFixed(1)}% vs AC)` : "当前筛选无可行解"
+    },
+    {
+      title: "峰值单卡吞吐 (Max Tok/s/GPU)",
+      val: bestTput ? `${Math.round(bestTput.tokens_per_sec_per_gpu).toLocaleString()} tok/s` : "N/A",
+      sub: bestTput ? `${bestTput.hw_short.split("·")[0]} · ${bestTput.compute_dtype.toUpperCase()} (${bestTput.gpu_peak_tflops}T) · MFU ${bestTput.mfu_pct.toFixed(1)}%` : "—"
+    },
+    {
+      title: "峰值写 / 每秒平均写数据量 (单卡)",
+      val: refOff && refOff.peak_write_bw_gpu > 0 ? `${refOff.peak_write_bw_gpu.toFixed(1)} / ${refOff.avg_write_gb_s_gpu.toFixed(1)} GB/s` : "0 / 0 GB/s (纯重计算)",
+      sub: refOff && refOff.peak_write_bw_gpu > 0 ? `峰值读 ${refOff.peak_read_bw_gpu.toFixed(1)} GB/s · 节点平均写 ${refOff.avg_write_gb_s_node.toFixed(0)} GB/s (${Math.round(refOff.node_tbw_day).toLocaleString()} TBW/d)` : "无 DDR 卸载流量"
+    },
+    {
+      title: "每次写数据大小 (单层宏块 / 单张量均块)",
+      val: refOff && refOff.write_size_layer_mb > 0 ? `${refOff.write_size_layer_mb.toFixed(0)} MB / ${refOff.avg_write_tensor_mb.toFixed(1)} MB` : "0 MB",
+      sub: refOff && refOff.write_size_layer_mb > 0 ? `${refOff.writes_per_sec_gpu.toFixed(1)} 次写/s/卡 · 推荐节点 DDR ${refOff.rec_node_ddr_gb} GB` : "仅 HBM 内重计算"
+    }
+  ];
+
+  document.getElementById("kpiCards").innerHTML = cards.map(c => `
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1">
+      <div class="text-xs text-[var(--muted-foreground)] truncate">${c.title}</div>
+      <div class="text-base sm:text-lg font-bold font-mono tabular-nums truncate">${c.val}</div>
+      <div class="text-xs text-[var(--muted-foreground)] truncate">${c.sub}</div>
+    </div>
+  `).join("");
+}
+
+// =========================================================================
+// 3. Canvas Chart 1: InferenceX-Style Interactive Pareto Frontier
+// =========================================================================
+function drawMarker(ctx, x, y, shape, size, fill, stroke) {
+  ctx.save();
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  if (shape === "circle") {
+    ctx.arc(x, y, size, 0, Math.PI * 2);
+  } else if (shape === "diamond") {
+    ctx.moveTo(x, y - size * 1.25); ctx.lineTo(x + size * 1.25, y);
+    ctx.lineTo(x, y + size * 1.25); ctx.lineTo(x - size * 1.25, y); ctx.closePath();
+  } else if (shape === "triangle") {
+    ctx.moveTo(x, y - size * 1.25); ctx.lineTo(x + size * 1.2, y + size); ctx.lineTo(x - size * 1.2, y + size); ctx.closePath();
+  } else if (shape === "square") {
+    ctx.rect(x - size * 0.9, y - size * 0.9, size * 1.8, size * 1.8);
+  } else {
+    ctx.moveTo(x - size, y); ctx.lineTo(x + size, y); ctx.moveTo(x, y - size); ctx.lineTo(x, y + size);
+    ctx.stroke(); ctx.restore(); return;
+  }
+  ctx.fill(); ctx.stroke(); ctx.restore();
+}
+
+function markerForStrategy(strat) {
+  if (strat === "ddr_offload_bf16") return "circle";
+  if (strat === "ddr_offload_fp8") return "diamond";
+  if (strat === "ddr_offload_fp4") return "triangle";
+  if (strat === "hybrid_sac_offload") return "cross";
+  return "square";
+}
+
+function drawPareto() {
+  const canvas = document.getElementById("paretoCanvas");
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(320, rect.width) * dpr;
+  canvas.height = rect.height * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const W = rect.width, H = rect.height;
+  const pad = { l: 62, r: 22, t: 18, b: 44 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+
+  const fg = cssVar("--foreground"), muted = cssVar("--muted-foreground"), border = cssVar("--border"), primary = cssVar("--primary");
+  ctx.clearRect(0, 0, W, H);
+
+  const pts = state.currentPoints.filter(p => p.feasible);
+  state.canvasDots = [];
+  if (!pts.length) {
+    ctx.fillStyle = muted; ctx.font = "13px sans-serif";
+    ctx.fillText("当前筛选条件下无可行解（HBM OOM），请调整 GPU 或精度组合。", pad.l + 20, H / 2);
+    return;
+  }
+
+  const xKey = state.xAxis, yKey = state.yAxis;
+  let xMin = Math.min(...pts.map(p => p[xKey])), xMax = Math.max(...pts.map(p => p[xKey]));
+  let yMin = Math.min(...pts.map(p => p[yKey])), yMax = Math.max(...pts.map(p => p[yKey]));
+  if (xMax === xMin) { xMin = Math.max(0, xMin - 1); xMax += 1; }
+  if (yMax === yMin) { yMin = Math.max(0, yMin - 1); yMax += 1; }
+  const xSpan = xMax - xMin, ySpan = yMax - yMin;
+  xMin = Math.max(0, xMin - xSpan * 0.08); xMax += xSpan * 0.08;
+  yMin = Math.min(yMin, yMin - ySpan * 0.08); yMax += ySpan * 0.10;
+
+  const sx = v => pad.l + ((v - xMin) / (xMax - xMin)) * pw;
+  const sy = v => pad.t + ph - ((v - yMin) / (yMax - yMin)) * ph;
+
+  // Grid lines
+  ctx.strokeStyle = border; ctx.lineWidth = 1; ctx.font = "12px monospace"; ctx.fillStyle = muted;
+  for (let i = 0; i <= 5; i++) {
+    const gy = pad.t + (ph / 5) * i;
+    const yv = yMax - ((yMax - yMin) / 5) * i;
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
+    ctx.textAlign = "right";
+    ctx.fillText(yv >= 100 ? Math.round(yv) : yv.toFixed(1), pad.l - 8, gy + 4);
+  }
+  for (let i = 0; i <= 5; i++) {
+    const gx = pad.l + (pw / 5) * i;
+    const xv = xMin + ((xMax - xMin) / 5) * i;
+    ctx.beginPath(); ctx.moveTo(gx, pad.t); ctx.lineTo(gx, H - pad.b); ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillText(xv >= 100 ? Math.round(xv) : xv.toFixed(2), gx, H - pad.b + 16);
+  }
+
+  // Axis labels
+  const xLabel = document.getElementById("xAxisSelect").selectedOptions[0].textContent;
+  const yLabel = document.getElementById("yAxisSelect").selectedOptions[0].textContent;
+  ctx.fillStyle = fg; ctx.font = "12px sans-serif"; ctx.textAlign = "center";
+  ctx.fillText(xLabel, pad.l + pw / 2, H - 6);
+  ctx.save(); ctx.translate(15, pad.t + ph / 2); ctx.rotate(-Math.PI / 2);
+  ctx.fillText(yLabel, 0, 0); ctx.restore();
+
+  // Draw per-HW Pareto curves (InferenceX multi-SKU frontier lines!)
+  const byHw = {};
+  pts.forEach(p => (byHw[p.hw_key] = byHw[p.hw_key] || []).push(p));
+  Object.entries(byHw).forEach(([hkey, arr]) => {
+    const col = cssVar(arr[0].colorToken);
+    const sorted = [...arr].sort((a,b) => a[xKey] - b[xKey] || b[yKey] - a[yKey]);
+    // Compute local envelope (upper hull as X increases)
+    const env = [];
+    let maxY = -Infinity;
+    sorted.forEach(p => { if (p[yKey] > maxY) { env.push(p); maxY = p[yKey]; } });
+
+    if (env.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      env.forEach((p, idx) => {
+        const px = sx(p[xKey]), py = sy(p[yKey]);
+        if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Plot all points
+    arr.forEach(p => {
+      const px = sx(p[xKey]), py = sy(p[yKey]);
+      const shape = markerForStrategy(p.strategy);
+      const sz = p.is_pareto ? 6.5 : 5;
+      drawMarker(ctx, px, py, shape, sz, col, p.is_pareto ? fg : col);
+      if (p.is_pareto) {
+        ctx.save(); ctx.strokeStyle = primary; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.arc(px, py, 10, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+      }
+      state.canvasDots.push({ x: px, y: py, p });
+    });
+  });
+
+  // Legend
+  document.getElementById("paretoLegend").innerHTML = `
+    <div class="flex flex-wrap items-center gap-3">
+      <span>● BF16 卸载</span>
+      <span>◆ FP8 卸载</span>
+      <span>▲ FP4 卸载</span>
+      <span>✚ Hybrid SAC+卸载</span>
+      <span>■ Full/Sel-AC 重计算</span>
+    </div>
+    <div class="text-[var(--primary)] font-medium">◎ 全局 Pareto 最优点</div>
+  `;
+}
+
+// =========================================================================
+// 4. Canvas Chart 2: Read vs Write Bandwidth & Sustained Avg Write Rate
+// =========================================================================
+function drawRWChart() {
+  const canvas = document.getElementById("rwCanvas");
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(300, rect.width) * dpr;
+  canvas.height = rect.height * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const W = rect.width, H = rect.height;
+  const pad = { l: 52, r: 16, t: 24, b: 54 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+
+  const fg = cssVar("--foreground"), muted = cssVar("--muted-foreground"), border = cssVar("--border");
+  const cWrite = cssVar("--chart-1"), cRead = cssVar("--chart-2"), cAvg = cssVar("--chart-3"), cWarn = cssVar("--error");
+  ctx.clearRect(0, 0, W, H);
+
+  const pts = state.allModelPoints.filter(p => p.hw_key === state.rwHw && p.activation_dtype !== "ac" && !p.strategy.startsWith("hybrid"));
+  if (!pts.length) return;
+
+  const availW = pts[0].avail_write_bw_gpu;
+  const maxVal = Math.max(availW * 1.15, ...pts.map(p => p.peak_write_bw_gpu)) * 1.08;
+  const sy = v => pad.t + ph - (v / maxVal) * ph;
+
+  // Grid
+  ctx.strokeStyle = border; ctx.fillStyle = muted; ctx.font = "11px monospace";
+  for (let i = 0; i <= 4; i++) {
+    const gy = pad.t + (ph / 4) * i;
+    const v = maxVal - (maxVal / 4) * i;
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(W - pad.r, gy); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText(Math.round(v), pad.l - 6, gy + 4);
+  }
+
+  // Available Write Ceiling Line
+  const ceilY = sy(availW);
+  ctx.save(); ctx.strokeStyle = cWarn; ctx.lineWidth = 1.6; ctx.setLineDash([5, 3]);
+  ctx.beginPath(); ctx.moveTo(pad.l, ceilY); ctx.lineTo(W - pad.r, ceilY); ctx.stroke();
+  ctx.fillStyle = cWarn; ctx.font = "11px monospace"; ctx.textAlign = "right";
+  ctx.fillText(`可用有效写带宽上限: ${availW.toFixed(0)} GB/s`, W - pad.r - 4, ceilY - 5);
+  ctx.restore();
+
+  // Grouped bars: Peak Write | Peak Read | Avg Write Rate
+  const grpW = pw / pts.length;
+  const bw = Math.max(4, Math.min(14, (grpW - 10) / 3));
+  pts.forEach((p, i) => {
+    const cx = pad.l + grpW * i + grpW / 2;
+    const x0 = cx - bw * 1.5 - 1;
+    const bars = [
+      [p.peak_write_bw_gpu, cWrite],
+      [p.peak_read_bw_gpu, cRead],
+      [p.avg_write_gb_s_gpu, cAvg]
+    ];
+    bars.forEach(([val, col], bi) => {
+      const y = sy(val), h = pad.t + ph - y;
+      ctx.fillStyle = col;
+      ctx.fillRect(x0 + bi * (bw + 1), y, bw, Math.max(1, h));
+    });
+    ctx.fillStyle = muted; ctx.font = "11px monospace"; ctx.textAlign = "center";
+    const lbl = `${p.compute_dtype.toUpperCase()}/${p.activation_dtype.toUpperCase()}`;
+    ctx.save(); ctx.translate(cx, H - pad.b + 12); ctx.rotate(-0.35);
+    ctx.fillText(lbl, 0, 0); ctx.restore();
+  });
+
+  // Top inline legend
+  ctx.font = "11px sans-serif"; ctx.textAlign = "left";
+  [["峰值写 D2H", cWrite, 0], ["峰值读 H2D", cRead, 82], ["每秒平均写", cAvg, 164]].forEach(([t, c, ox]) => {
+    ctx.fillStyle = c; ctx.fillRect(pad.l + ox, 6, 10, 10);
+    ctx.fillStyle = fg; ctx.fillText(t, pad.l + ox + 14, 15);
+  });
+
+  // Granularity strip (BF16 / FP8 / FP4 per-write size)
+  const byAct = {};
+  pts.forEach(p => { if (!byAct[p.activation_dtype]) byAct[p.activation_dtype] = p; });
+  document.getElementById("granularityGrid").innerHTML = ["bf16", "fp8", "fp4"].map(dt => {
+    const p = byAct[dt];
+    if (!p) return "";
+    return `
+      <div class="bg-[var(--background)] border border-[var(--border)] rounded p-2 space-y-0.5">
+        <div class="text-[var(--muted-foreground)] font-medium">${dt.toUpperCase()} 每次写大小</div>
+        <div class="font-mono font-bold text-sm">${p.write_size_layer_mb.toFixed(0)} MB<span class="text-xs font-normal text-[var(--muted-foreground)]"> /层</span></div>
+        <div class="font-mono text-[var(--muted-foreground)]">单张量均 ${p.avg_write_tensor_mb.toFixed(1)} MB</div>
+      </div>
+    `;
+  }).join("");
+}
+
+// =========================================================================
+// 5. Panel 3: Compute Precision x Activation Precision Cross Matrix
+// =========================================================================
+function renderPrecisionMatrix() {
+  const hw = getHardwareCatalog()[state.rwHw];
+  document.getElementById("matrixHwBadge").textContent = `${hw.short} · seq=${state.seqLen/1024}K · ${state.fw.toUpperCase()}`;
+  const pts = state.allModelPoints.filter(p => p.hw_key === state.rwHw);
+  const compList = ["bf16", "fp8", "fp4"];
+  const colSpecs = [
+    ["full_ac", "Full-AC (重计算基线)"],
+    ["ddr_offload_bf16", "BF16 激活卸载"],
+    ["ddr_offload_fp8", "FP8 激活卸载"],
+    ["ddr_offload_fp4", "FP4 激活卸载"]
+  ];
+
+  let html = `<table class="w-full text-xs border-collapse">
+    <thead><tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+      <th class="p-2 text-left">计算精度 (GPU 算力)</th>
+      ${colSpecs.map(([,lbl]) => `<th class="p-2 text-left">${lbl}</th>`).join("")}
+    </tr></thead><tbody class="divide-y divide-[var(--border)]">`;
+
+  compList.forEach(comp => {
+    const tflops = comp === "fp4" ? hw.fp4 : (comp === "fp8" ? hw.fp8 : hw.bf16);
+    html += `<tr><td class="p-2 font-mono font-semibold whitespace-nowrap">${comp.toUpperCase()}<div class="text-[var(--muted-foreground)] font-normal">${tflops ? tflops + " TFLOPS" : "硬件不支持"}</div></td>`;
+    colSpecs.forEach(([strat]) => {
+      const p = pts.find(x => x.compute_dtype === comp && x.strategy === strat);
+      if (!p) {
+        html += `<td class="p-2 text-[var(--muted-foreground)] bg-[var(--background)]/40">— 不支持 —</td>`;
+      } else {
+        const ok = p.feasible && p.overlap_pct >= 99.0;
+        const badgeCol = !p.feasible ? "text-[var(--error)]" : (p.slowdown_pct > 2 ? "text-[var(--warning)]" : "text-[var(--success)]");
+        html += `<td class="p-2 font-mono align-top">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-bold">$${p.cost_per_mtok.toFixed(3)}/M</span>
+            <span class="${badgeCol} font-semibold">${!p.feasible ? "HBM OOM" : (p.activation_dtype === "ac" ? "AC 基线" : `掩盖 ${p.overlap_pct.toFixed(0)}%`)}</span>
+          </div>
+          <div class="text-[var(--muted-foreground)] mt-0.5">
+            吞吐 ${Math.round(p.tokens_per_sec_per_gpu)} tok/s · MFU ${p.mfu_pct.toFixed(1)}%
+          </div>
+          <div class="text-[var(--muted-foreground)]">
+            ${p.peak_write_bw_gpu > 0
+              ? `峰写 ${p.peak_write_bw_gpu.toFixed(0)} / 均写 ${p.avg_write_gb_s_gpu.toFixed(1)} GB/s · 每次 ${p.write_size_layer_mb.toFixed(0)}MB`
+              : `HBM ${p.hbm_peak_gb.toFixed(0)} GB · 额外重算 +50% Bwd`}
+          </div>
+        </td>`;
+      }
+    });
+    html += `</tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById("precisionMatrix").innerHTML = html;
+}
+
+// =========================================================================
+// 6. Panel 4: Sortable Full Telemetry Table & CSV Export
+// =========================================================================
+const TABLE_COLS = [
+  ["hw_short", "GPU 规格"],
+  ["recipe_label", "精度与策略"],
+  ["gpu_peak_tflops", "GPU算力(T)"],
+  ["tokens_per_sec_per_gpu", "Tok/s/GPU"],
+  ["mfu_pct", "MFU(%)"],
+  ["cost_per_mtok", "$/MTok"],
+  ["tco_save_vs_full_ac_pct", "省成本(%)"],
+  ["peak_write_bw_gpu", "峰写(GB/s)"],
+  ["peak_read_bw_gpu", "峰读(GB/s)"],
+  ["avg_write_gb_s_gpu", "均写(GB/s/卡)"],
+  ["write_size_layer_mb", "单层写(MB)"],
+  ["avg_write_tensor_mb", "张量写(MB)"],
+  ["rec_node_ddr_gb", "节点DDR(G)"],
+  ["overlap_pct", "掩盖(%)"],
+  ["bottleneck", "状态/瓶颈"]
+];
+
+function renderTable() {
+  const th = document.getElementById("tableHead");
+  th.innerHTML = TABLE_COLS.map(([k, lbl]) => `
+    <th class="py-2 px-2 cursor-pointer hover:text-[var(--foreground)] select-none" data-col="${k}">
+      ${lbl}${state.sortCol === k ? (state.sortAsc ? " ▲" : " ▼") : ""}
+    </th>
+  `).join("");
+  th.querySelectorAll("th").forEach(el => {
+    el.onclick = () => {
+      const c = el.dataset.col;
+      if (state.sortCol === c) state.sortAsc = !state.sortAsc;
+      else { state.sortCol = c; state.sortAsc = true; }
+      renderTable();
+    };
+  });
+
+  const sorted = [...state.currentPoints].sort((a,b) => {
+    const va = a[state.sortCol], vb = b[state.sortCol];
+    const cmp = typeof va === "string" ? va.localeCompare(vb) : va - vb;
+    return state.sortAsc ? cmp : -cmp;
+  });
+
+  document.getElementById("tableCount").textContent = `共 ${sorted.length} 条配置（${sorted.filter(x=>x.feasible).length} 条可行）`;
+  document.getElementById("tableBody").innerHTML = sorted.map(p => {
+    const stCls = p.bottleneck === "COMPUTE_BOUND_OK" ? "text-[var(--success)]" : (p.bottleneck === "HBM_OOM" ? "text-[var(--error)]" : "text-[var(--warning)]");
+    return `<tr class="hover:bg-[var(--background)]/60 ${!p.feasible ? "opacity-55" : ""}">
+      <td class="py-1.5 px-2 font-sans">${p.hw_short.split("·")[0]}</td>
+      <td class="py-1.5 px-2 font-sans">${p.is_pareto ? "◎ " : ""}${p.recipe_label}</td>
+      <td class="py-1.5 px-2">${p.gpu_peak_tflops}</td>
+      <td class="py-1.5 px-2 font-semibold">${Math.round(p.tokens_per_sec_per_gpu).toLocaleString()}</td>
+      <td class="py-1.5 px-2">${p.mfu_pct.toFixed(1)}%</td>
+      <td class="py-1.5 px-2 font-semibold">$${p.cost_per_mtok.toFixed(3)}</td>
+      <td class="py-1.5 px-2 ${p.tco_save_vs_full_ac_pct > 0 ? "text-[var(--success)]" : ""}">${p.tco_save_vs_full_ac_pct >= 0 ? "+" : ""}${p.tco_save_vs_full_ac_pct.toFixed(1)}%</td>
+      <td class="py-1.5 px-2">${p.peak_write_bw_gpu.toFixed(1)}</td>
+      <td class="py-1.5 px-2">${p.peak_read_bw_gpu.toFixed(1)}</td>
+      <td class="py-1.5 px-2">${p.avg_write_gb_s_gpu.toFixed(2)}</td>
+      <td class="py-1.5 px-2">${p.write_size_layer_mb.toFixed(1)}</td>
+      <td class="py-1.5 px-2">${p.avg_write_tensor_mb.toFixed(1)}</td>
+      <td class="py-1.5 px-2">${p.rec_node_ddr_gb}</td>
+      <td class="py-1.5 px-2">${p.overlap_pct.toFixed(1)}%</td>
+      <td class="py-1.5 px-2 font-sans font-medium ${stCls}">${p.bottleneck}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderAll() {
+  buildControls();
+  computeFilteredDataset();
+  renderKPIs();
+  drawPareto();
+  drawRWChart();
+  renderPrecisionMatrix();
+  renderTable();
+}
+
+// Hover Tooltip on Pareto Canvas
+const pCanvas = document.getElementById("paretoCanvas");
+const tip = document.getElementById("tooltip");
+pCanvas.addEventListener("mousemove", e => {
+  const rect = pCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  let best = null, minD = 18;
+  for (const d of state.canvasDots) {
+    const dist = Math.hypot(d.x - mx, d.y - my);
+    if (dist < minD) { minD = dist; best = d; }
+  }
+  if (!best) { tip.classList.add("hidden"); return; }
+  const p = best.p;
+  tip.innerHTML = `
+    <div class="font-semibold text-[var(--foreground)]">${p.hw_short}</div>
+    <div class="text-[var(--primary)] font-medium">${p.recipe_label} ${p.is_pareto ? "· ◎ Pareto 最优" : ""}</div>
+    <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 pt-1 border-t border-[var(--border)] font-mono">
+      <span class="text-[var(--muted-foreground)]">GPU算力:</span><span>${p.gpu_peak_tflops} TFLOPS (${p.compute_dtype.toUpperCase()})</span>
+      <span class="text-[var(--muted-foreground)]">吞吐/MFU:</span><span>${Math.round(p.tokens_per_sec_per_gpu)} tok/s · ${p.mfu_pct.toFixed(1)}%</span>
+      <span class="text-[var(--muted-foreground)]">单位成本:</span><span>$${p.cost_per_mtok.toFixed(3)}/M (总 $${p.total_tco_m.toFixed(2)}M)</span>
+      <span class="text-[var(--muted-foreground)]">峰值写/读:</span><span>${p.peak_write_bw_gpu.toFixed(1)} / ${p.peak_read_bw_gpu.toFixed(1)} GB/s</span>
+      <span class="text-[var(--muted-foreground)]">每秒均写:</span><span>${p.avg_write_gb_s_gpu.toFixed(2)} GB/s/卡 (${p.avg_write_gb_s_node.toFixed(0)} GB/s/节点)</span>
+      <span class="text-[var(--muted-foreground)]">每次写大小:</span><span>${p.write_size_layer_mb.toFixed(1)} MB/层 · ${p.avg_write_tensor_mb.toFixed(1)} MB/张量</span>
+      <span class="text-[var(--muted-foreground)]">节点 DDR:</span><span>${p.req_ddr_node_gb.toFixed(0)} → ${p.rec_node_ddr_gb} GB</span>
+      <span class="text-[var(--muted-foreground)]">掩盖/Stall:</span><span>${p.overlap_pct.toFixed(1)}% · $${p.stall_cost_k.toFixed(0)}K Stall</span>
+      <span class="text-[var(--muted-foreground)]">DDR扩容/电费:</span><span>$${p.ddr_capex_k.toFixed(0)}K / $${p.power_opex_k.toFixed(1)}K</span>
+    </div>
+  `;
+  tip.classList.remove("hidden");
+  tip.style.left = Math.min(window.innerWidth - 330, e.clientX + 14) + "px";
+  tip.style.top = Math.min(window.innerHeight - 230, e.clientY + 14) + "px";
+});
+pCanvas.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+
+// Event wiring
+document.getElementById("seqLenSelect").onchange = e => { state.seqLen = Number(e.target.value); renderAll(); };
+document.getElementById("xAxisSelect").onchange = e => { state.xAxis = e.target.value; drawPareto(); };
+document.getElementById("yAxisSelect").onchange = e => { state.yAxis = e.target.value; drawPareto(); };
+document.getElementById("rwHwSelect").onchange = e => { state.rwHw = e.target.value; drawRWChart(); renderPrecisionMatrix(); };
+document.getElementById("toggleCustomBtn").onclick = () => document.getElementById("customGpuPanel").classList.toggle("hidden");
+["cBf16","cFp8","cFp4","cHbm","cPcie","cCh"].forEach(id => {
+  document.getElementById(id).oninput = () => renderAll();
+});
+document.getElementById("resetCustomBtn").onclick = () => {
+  document.getElementById("cBf16").value = 2000;
+  document.getElementById("cFp8").value = 4000;
+  document.getElementById("cFp4").value = 8000;
+  document.getElementById("cHbm").value = 192;
+  document.getElementById("cPcie").value = 105;
+  document.getElementById("cCh").value = 12;
+  renderAll();
+};
+document.getElementById("exportCsvBtn").onclick = () => {
+  const hdr = TABLE_COLS.map(([,l]) => l).join(",");
+  const rows = state.currentPoints.map(p => TABLE_COLS.map(([k]) => `"${p[k]}"`).join(","));
+  const blob = new Blob([[hdr, ...rows].join("\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `offloadx_${state.model}_${state.fw}_seq${state.seqLen}.csv`;
+  a.click();
+};
+
+window.addEventListener("resize", () => { drawPareto(); drawRWChart(); });
+window.addEventListener("themechange", () => { drawPareto(); drawRWChart(); });
+
+renderAll();
+</script>
+</body>
+</html>
