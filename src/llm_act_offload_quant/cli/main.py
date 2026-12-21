@@ -24,6 +24,7 @@ from ..evaluation import (
     evaluate_ddr_requirements,
     evaluate_media_matrix,
 )
+from ..tracing import simulate_trace_offload, trace_symbolic_dryrun
 from .formatting import format_ddr_report, format_strategy_comparison, format_table
 
 
@@ -141,6 +142,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_mx = sub.add_parser("matrix", help="Evaluate 6 DDR/Interconnect media tiers")
     add_common(p_mx)
     p_mx.add_argument("--strategy", default="ddr_offload_bf16")
+
+    p_tr = sub.add_parser(
+        "trace",
+        help="Single-machine TorchTitan/HF dry-run trace: inspect op shapes, comm/compute streams, and 3-stream offload",
+    )
+    add_common(p_tr)
+    p_tr.add_argument(
+        "--strategy",
+        default="ddr_offload_fp8",
+        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "hybrid_sac_offload"],
+    )
+    p_tr.add_argument("--export-trace-ir", default=None, help="Save ExecutionTrace IR JSON to file")
+    p_tr.add_argument("--export-chrome-trace", default=None, help="Export Perfetto/Chrome Trace timeline JSON")
+    p_tr.add_argument("--show-layer-ops", action="store_true", help="Print layer-0 compute ops, comms, and saved tensors")
 
     return parser
 
@@ -290,6 +305,76 @@ def main(argv: list[str] | None = None) -> int:
                 ["Media Tier", "Node Cap", "Eff Write BW", "Bottleneck", "Overlap", "Slowdown", "MFU", "Zero-Stall"],
                 rows,
             ))
+        return 0
+
+    if args.command == "trace":
+        model, hw, dist, _ = _resolve_model_hw_dist(args)
+        trace = trace_symbolic_dryrun(model, hw, dist, calibrate_timing=True)
+        sim = simulate_trace_offload(trace, hw, dist)
+
+        if args.export_trace_ir:
+            trace.save_json(args.export_trace_ir)
+        if args.export_chrome_trace:
+            sim.export_chrome_trace(args.export_chrome_trace)
+
+        if args.json:
+            payload = dataclasses.asdict(sim)
+            payload.pop("events", None)  # keep JSON compact; full timeline via --export-chrome-trace
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        print(f"=== Single-Machine Dry-Run Trace Report: {sim.model_name} [{sim.framework.upper()} | {sim.activation_strategy}] ===")
+        print(
+            f"Backend: {sim.trace_backend} | Virtual World: {sim.world_size} GPUs "
+            f"(DP_shard={trace.dp_shard}, DP_rep={trace.dp_replicate}, TP={trace.tp_size}, PP={trace.pp_size}, CP={trace.cp_size}, EP={trace.ep_size})"
+        )
+        print(
+            f"Traced Metadata: {sim.effective_layers_on_rank} eff layers/rank | "
+            f"{sim.total_traced_compute_ops} Compute Ops | {sim.total_traced_comm_ops} Comm Ops | "
+            f"{sim.total_traced_saved_tensors} Saved Activation Tensors"
+        )
+        print(
+            f"HBM Peak (No-Offload -> Offload): {sim.hbm_peak_no_offload_gb:.1f} GB -> {sim.hbm_peak_with_offload_gb:.1f} GB "
+            f"(Saved: {sim.hbm_saved_gb:.1f} GB)"
+        )
+        print(
+            f"DDR Capacity Req (GPU / Node -> Rec Tier): {sim.req_ddr_cap_per_gpu_gb:.1f} GB / "
+            f"{sim.req_ddr_cap_per_node_gb:.0f} GB -> {sim.recommended_node_ddr_gb} GB"
+        )
+        print(
+            f"Offload Bandwidth Req (Avg / Peak D2H Write): {sim.avg_d2h_bw_per_gpu_gb_s:.1f} / "
+            f"{sim.peak_d2h_bw_per_gpu_gb_s:.1f} GB/s per GPU (Node Peak Write: {sim.req_node_ddr_write_bw_gb_s:.0f} GB/s | "
+            f"Avail D2H: {sim.avail_d2h_bw_per_gpu_gb_s:.1f} GB/s)"
+        )
+        print(
+            f"3-Stream Timeline (1 MB): Compute={sim.total_compute_ms:.1f} ms | ExposedComm={sim.total_exposed_comm_ms:.1f} ms | "
+            f"TotalDMA={sim.total_dma_transfer_ms:.1f} ms | ExposedStall={sim.total_exposed_dma_stall_ms:.2f} ms | "
+            f"Overlap={sim.overlap_ratio_pct:.1f}% | Slowdown=+{sim.slowdown_pct:.2f}%"
+        )
+
+        if args.show_layer_ops and trace.layers:
+            ly = trace.layers[0]
+            print(f"\n--- Layer 0 Traced Compute Stream (Forward, {len(ly.forward_ops)} ops) ---")
+            op_rows = [
+                [op.op_name, op.op_category, str(op.input_shapes), str(op.output_shapes), f"{op.flops / 1e9:.1f}G", f"{op.duration_ms:.3f}ms"]
+                for op in ly.forward_ops
+            ]
+            print(format_table(["Op", "Cat", "Input Shapes", "Output Shapes", "FLOPs", "Time"], op_rows))
+
+            print(f"\n--- Layer 0 Traced Comm Stream (Fwd+Bwd, {len(ly.forward_comms) + len(ly.backward_comms)} ops) ---")
+            c_rows = [
+                [c.phase, c.primitive, c.mesh_dim, f"G={c.group_size}", str(c.tensor_shape), f"{c.algo_bytes / 1e6:.1f}MB", f"{c.duration_ms:.3f}ms"]
+                for c in (*ly.forward_comms, *ly.backward_comms)
+            ]
+            print(format_table(["Phase", "Primitive", "MeshDim", "Group", "Shape", "AlgoVol", "Time"], c_rows))
+
+            print(f"\n--- Layer 0 Saved Autograd Activations ({len(ly.saved_activations)} tensors, {ly.total_saved_activation_bytes / 1e6:.1f} MB) ---")
+            a_rows = [
+                [a.tensor_name, a.producer_op, str(a.shape), a.dtype, f"{a.nbytes / 1e6:.2f}MB", "YES" if a.offloadable else "HBM"]
+                for a in ly.saved_activations
+            ]
+            print(format_table(["Tensor", "Producer", "Local Shape", "Dtype", "Size", "Offload"], a_rows))
+
         return 0
 
     return 1

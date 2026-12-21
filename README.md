@@ -75,6 +75,12 @@ llm-act-offload-quant/
 │   ├── adapters/                        # HuggingFace JSON & TorchTitan TOML 双向适配
 │   │   ├── huggingface.py
 │   │   └── torchtitan.py
+│   ├── tracing/                         # 单机 TorchTitan Dry-Run 追踪与三流卸载仿真
+│   │   ├── trace_ir.py                  # 统一 ExecutionTrace IR（Shape/计算流/通信流/保存激活）
+│   │   ├── torchtitan_runtime.py        # 真实单机 FakePG + Meta/FakeTensorMode + saved_tensors_hooks
+│   │   ├── symbolic_tracer.py           # 零依赖单机符号 Dry-Run 追踪器
+│   │   ├── op_cost_model.py             # GPU Roofline + 可选单卡 CUDA Event 算子耗时标定
+│   │   └── stream_simulator.py          # Compute || Comm || DMA 三流并行仿真 & Perfetto 导出
 │   ├── catalog/                         # 前沿模型、GPU/DDR 硬件平台与推荐拓扑目录
 │   │   ├── models.py
 │   │   ├── hardware.py
@@ -84,7 +90,7 @@ llm-act-offload-quant/
 │       └── main.py
 ├── tests/                               # 镜像测试金字塔（单元测试 + 端到端集成测试）
 │   ├── conftest.py
-│   ├── unit/{core,modeling,distributed,evaluation,adapters,catalog}/
+│   ├── unit/{core,modeling,distributed,evaluation,adapters,tracing,catalog}/
 │   └── integration/test_cli_e2e.py
 └── scripts/
     └── generate_frontier_benchmarks.py  # 一键复现全量前沿模型对比基准
@@ -95,16 +101,18 @@ llm-act-offload-quant/
 ## 快速开始
 
 ```bash
-# 1. 一键校验代码规范 + 全部单元与集成测试
+# 1. 一键校验代码规范 + 全部 48 项单元与集成测试
 make check
 
-# 2. 运行六大前沿模型全量收益/成本/框架/DDR 介质矩阵基准
-make bench
+# 2. 单机运行 TorchTitan + HuggingFace Dry-Run 追踪（输出精确算子 Shape、通信流、计算流、保存激活与三流卸载带宽/容量，导出 Perfetto 时间轴）
+PYTHONPATH=src python3 -m llm_act_offload_quant trace \
+  --hf-config configs/huggingface/deepseek_v4_pro.json \
+  --torchtitan-config configs/torchtitan/deepseek_v4_pro_fsdp2_offload.toml \
+  --show-layer-ops \
+  --export-chrome-trace /tmp/ds_v4_pro_3stream.json
 
-# 3. 直接使用 HuggingFace config.json + TorchTitan TOML 联合分析
-PYTHONPATH=src python3 -m llm_act_offload_quant analyze \
-  --hf-config configs/huggingface/glm_54.json \
-  --torchtitan-config configs/torchtitan/glm_54_hsdp_fp8_offload.toml
+# 3. 运行六大前沿模型全量收益/成本/框架/DDR 介质矩阵基准
+make bench
 
 # 4. 激活重计算 vs 激活卸载 TCO/ROI 全策略对比
 PYTHONPATH=src python3 -m llm_act_offload_quant compare-strategies \

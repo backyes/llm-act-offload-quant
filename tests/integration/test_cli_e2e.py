@@ -61,3 +61,28 @@ def test_cli_e2e_with_repo_hf_json_and_torchtitan_toml(capsys, repo_root: Path) 
     assert out["arch"]["framework"] == "fsdp"
     assert out["arch"]["activation_strategy"] == "ddr_offload_fp8"
     assert out["arch"]["effective_layers_per_rank"] == 106.0
+
+
+def test_cli_trace_dryrun_and_perfetto_export(capsys, repo_root: Path, tmp_path: Path) -> None:
+    hf_cfg = repo_root / "configs" / "huggingface" / "deepseek_v4_pro.json"
+    titan_cfg = repo_root / "configs" / "torchtitan" / "deepseek_v4_pro_fsdp2_offload.toml"
+    ir_path = tmp_path / "trace_ir.json"
+    chrome_path = tmp_path / "perfetto.json"
+
+    rc = main([
+        "trace",
+        "--hf-config", str(hf_cfg),
+        "--torchtitan-config", str(titan_cfg),
+        "--show-layer-ops",
+        "--export-trace-ir", str(ir_path),
+        "--export-chrome-trace", str(chrome_path),
+    ])
+    assert rc == 0
+    txt = capsys.readouterr().out
+    assert "Single-Machine Dry-Run Trace Report" in txt
+    assert "Layer 0 Traced Compute Stream" in txt
+    assert "Layer 0 Traced Comm Stream" in txt
+    assert "Layer 0 Saved Autograd Activations" in txt
+    assert ir_path.exists()
+    assert chrome_path.exists()
+
