@@ -1,0 +1,24 @@
+[model]
+name = "DeepSeek-V4-Pro (1.6T/49B mHC-MoE)"
+
+[training]
+seq_len = 32768
+batch_size = 1
+
+[parallelism]
+data_parallel_shard_degree = 32
+data_parallel_replicate_degree = 1
+tensor_parallel_degree = 4
+pipeline_parallel_degree = 1
+context_parallel_degree = 2
+expert_parallel_degree = 32
+pipeline_parallel_schedule = "1F1B"
+enable_sequence_parallel = true
+
+[activation_checkpoint]
+mode = "none"
+enable_offloading = true
+offload_ratio = 1.0
+
+[float8]
+enable_fp8_activation_offload = true

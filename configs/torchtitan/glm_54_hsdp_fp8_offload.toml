@@ -1,0 +1,24 @@
+[model]
+name = "GLM-5.4 (753B Loop-106L MoE+DSA)"
+
+[training]
+seq_len = 32768
+batch_size = 1
+
+[parallelism]
+data_parallel_shard_degree = 8
+data_parallel_replicate_degree = 8
+tensor_parallel_degree = 2
+pipeline_parallel_degree = 1
+context_parallel_degree = 2
+expert_parallel_degree = 16
+pipeline_parallel_schedule = "1F1B"
+enable_sequence_parallel = true
+
+[activation_checkpoint]
+mode = "none"
+enable_offloading = true
+offload_ratio = 1.0
+
+[float8]
+enable_fp8_activation_offload = true

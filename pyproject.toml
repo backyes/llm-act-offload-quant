@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-act-offload-quant"
-version = "1.0.0"
-description = "Quantitative modeling and TCO/DDR sizing engine for LLM activation offloading vs. activation recomputation across FSDP, Megatron-LM, and DeepSpeed."
+version = "1.1.0"
+description = "Quantitative modeling and TCO/DDR sizing engine for LLM activation offloading vs. activation recomputation across FSDP/TorchTitan, Megatron-LM, and DeepSpeed."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [
     {name = "LLM Systems Engineering Team"}
@@ -18,6 +18,7 @@ keywords = [
     "activation-checkpointing",
     "ddr5",
     "fsdp",
+    "torchtitan",
     "megatron",
     "deepspeed",
     "tco",
@@ -32,7 +33,7 @@ dev = [
 ]
 
 [project.scripts]
-act-offload-quant = "llm_act_offload_quant.cli:main"
+act-offload-quant = "llm_act_offload_quant.cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -43,7 +44,7 @@ addopts = "-v --tb=short"
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "B"]

@@ -13,14 +13,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from llm_act_offload_quant.cli import FRONTIER_MODEL_KEYS, _format_table
-from llm_act_offload_quant.cost_benefit import compare_recomp_vs_offload
-from llm_act_offload_quant.ddr_evaluator import evaluate_ddr_requirements, evaluate_media_matrix
-from llm_act_offload_quant.presets import (
+from llm_act_offload_quant.catalog import (
     build_recommended_distributed_config,
     clone_preset_hw,
     clone_preset_model,
     get_default_cost_config,
+)
+from llm_act_offload_quant.cli.formatting import format_table
+from llm_act_offload_quant.core.constants import FRONTIER_MODEL_KEYS
+from llm_act_offload_quant.evaluation import (
+    compare_recomp_vs_offload,
+    evaluate_ddr_requirements,
+    evaluate_media_matrix,
 )
 
 
@@ -58,7 +62,7 @@ def run_all_benchmarks() -> None:
             f"{best.strategy}",
             f"-${save_vs_fac:.2f}M ({save_pct:.1f}%)",
         ])
-    print(_format_table(
+    print(format_table(
         ["Model", "Tot/Act", "NoOptHBM", "FullAC(MFU/TCO)", "SelAC", "BF16Off(MFU/BN)", "FP8Off(MFU/TCO)", "Hybrid", "BestTCO", "SaveVsFullAC"],
         rows,
     ))
@@ -89,7 +93,7 @@ def run_all_benchmarks() -> None:
                 f"+${gpu_save_m:.2f}M",
                 f"{roi:.1f}x",
             ])
-    print(_format_table(
+    print(format_table(
         ["Model:Mode", "NodeDDR", "IncrDDR", "ReqD2H/GPU", "Overlap", "DDR_CAPEX", "Pwr_OPEX", "RAS_Risk", "StallCost", "GPU_Save", "ROI"],
         c_rows,
     ))
@@ -117,7 +121,7 @@ def run_all_benchmarks() -> None:
                 rep.primary_bottleneck,
                 f"{rep.mfu_pct:.2f}%",
             ])
-    print(_format_table(
+    print(format_table(
         ["Model", "Framework", "Topology", "InFlt", "HBM", "NodeDDR", "D2H/GPU", "NodeWr", "TBW/day", "Bottleneck", "MFU"],
         fw_rows,
     ))
@@ -143,10 +147,10 @@ def run_all_benchmarks() -> None:
             ]
             for t in tiers
         ]
-        print(_format_table(["Media Tier", "Cap", "EffWrBW", "Bottleneck", "Overlap", "Slowdown", "MFU"], t_rows))
+        print(format_table(["Media Tier", "Cap", "EffWrBW", "Bottleneck", "Overlap", "Slowdown", "MFU"], t_rows))
 
     print("\n==========================================================================")
-    print("5. NEXT-GEN B200 (2250 TFLOPS, PCIe6, MRDIMM-8800) vs H200 COMPUTE-WINDOW EFFECT (GLM-5.4 & Kimi-K3)")
+    print("5. NEXT-GEN B200 (2250 TFLOPS, PCIe6, MRDIMM-8800) vs H200 COMPUTE-WINDOW EFFECT")
     print("==========================================================================")
     hw_b200 = clone_preset_hw("b200_pcie6_mrdimm8800", num_nodes=32)
     cost_b200 = get_default_cost_config("b200_pcie6_mrdimm8800")
@@ -170,7 +174,7 @@ def run_all_benchmarks() -> None:
             comp.best_tco_strategy,
             f"-${save_m:.2f}M",
         ])
-    print(_format_table(
+    print(format_table(
         ["Model(B200)", "BF16 D2H/GPU", "FP8 D2H/GPU", "FullAC MFU", "BF16Off MFU", "FP8Off MFU", "Best TCO", "Save vs FullAC"],
         b_rows,
     ))

@@ -1,15 +1,27 @@
-"""Shared pytest fixtures for llm_act_offload_quant test suite."""
+"""Shared pytest fixtures for unit and integration tests."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from llm_act_offload_quant.models import CostConfig, DistributedConfig, HardwareConfig, ModelConfig
-from llm_act_offload_quant.presets import (
+from llm_act_offload_quant.catalog import (
     clone_preset_hw,
     clone_preset_model,
     get_default_cost_config,
 )
+from llm_act_offload_quant.core import (
+    CostConfig,
+    DistributedConfig,
+    HardwareConfig,
+    ModelConfig,
+)
+
+
+@pytest.fixture
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
