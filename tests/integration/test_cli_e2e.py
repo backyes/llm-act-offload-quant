@@ -80,6 +80,8 @@ def test_cli_trace_dryrun_and_perfetto_export(capsys, repo_root: Path, tmp_path:
     assert rc == 0
     txt = capsys.readouterr().out
     assert "Single-Machine Dry-Run Trace Report" in txt
+    assert "Access Granularity:" in txt
+    assert "Workload I/O Dynamics:" in txt
     assert "Layer 0 Traced Compute Stream" in txt
     assert "Layer 0 Traced Comm Stream" in txt
     assert "Layer 0 Saved Autograd Activations" in txt
@@ -102,6 +104,8 @@ def test_cli_trace_dsv4_and_validate_calibrate(capsys, tmp_path: Path) -> None:
     txt = capsys.readouterr().out
     assert "TorchTitan DeepSeek-V4 Trace (debugmodel" in txt
     assert "Dual Roofline:" in txt
+    assert "Access Granularity:" in txt
+    assert "Workload I/O Dynamics:" in txt
     assert "Trace-Bridged TCO" in txt
     assert recipe_path.exists()
     assert "build_model_config" in recipe_path.read_text(encoding="utf-8")

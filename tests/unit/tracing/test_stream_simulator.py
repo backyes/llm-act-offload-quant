@@ -119,3 +119,78 @@ def test_activation_store_float8_blockwise128_dedup_and_pow2_pool(
     tr_pp.pp_size = 2
     sim_pp = simulate_trace_offload(tr_pp, h200_cluster, dist_tt)
     assert sim_pp.avail_d2h_bw_per_gpu_gb_s < sim.avail_d2h_bw_per_gpu_gb_s
+
+
+def test_workload_access_profile_granularity_filtering_and_pp_turnaround(
+    h200_cluster: HardwareConfig,
+) -> None:
+    from llm_act_offload_quant.catalog import clone_preset_model
+
+    deepseek_v4_flash = clone_preset_model("deepseek_v4_flash", seq_len=32768)
+    # 1. TorchTitan ActivationStore (PP=1, <1MiB filtering ON, Float8Blockwise128 + pow2 pool)
+    dist_tt = DistributedConfig(
+        framework="fsdp",
+        tp_size=2,
+        pp_size=1,
+        cp_size=1,
+        ep_size=8,
+        activation_strategy="ddr_offload_fp8",
+        remat_policy="default_w13_recomp",
+        offload_min_bytes=1 << 20,
+        keep_last_block_on_gpu=True,
+        quantize_block_input=False,
+        fp8_blockwise_scale_overhead=True,
+        pinned_pool_pow2_rounding=True,
+        torchtitan_activation_store_mode=True,
+    )
+    tr_fsdp = trace_symbolic_dryrun(deepseek_v4_flash, h200_cluster, dist_tt)
+    sim_fsdp = simulate_trace_offload(tr_fsdp, h200_cluster, dist_tt)
+    ap = sim_fsdp.access_profile
+    assert ap is not None
+
+    # Quantiles & layer group ordering
+    assert ap.offloaded_tensor_count > 100
+    assert 0.0 < ap.tensor_size_min_mb <= ap.tensor_size_p50_mb <= ap.tensor_size_p90_mb <= ap.tensor_size_max_mb
+    assert 0.0 < ap.layer_group_min_mb <= ap.layer_group_mean_mb <= ap.layer_group_max_mb
+    assert ap.layer_heterogeneity_ratio >= 1.05
+    assert abs(sum(ap.size_bucket_bytes_pct.values()) - 100.0) < 0.2
+
+    # <1 MiB filtering separated cleanly from non-offloadable HBM metadata
+    assert ap.filtered_small_tensor_count > 0
+    assert ap.filtered_small_tensor_mb > 0.0
+    assert ap.hbm_pinned_meta_count > 0
+    assert ap.tensor_size_min_mb >= 1.0  # all <1 MiB filtered out!
+
+    # DeepSeek-V4 Flash heterogeneous SWA / CSA / HCA layers tracked in breakdown
+    assert {"swa_moe", "csa_moe", "hca_moe"}.issubset(ap.layer_type_breakdown.keys())
+    assert ap.layer_type_breakdown["swa_moe"]["peak_d2h_gb_s"] > ap.layer_type_breakdown["csa_moe"]["peak_d2h_gb_s"]
+    assert 90.0 <= ap.pcie_dma_efficiency_pct <= 96.0
+
+    # 2. Naive legacy mode (min_bytes=0) offloads tiny <1 MiB tensors -> lower min size & higher DMA OPS
+    dist_naive = copy.deepcopy(dist_tt)
+    dist_naive.torchtitan_activation_store_mode = False
+    dist_naive.remat_policy = "legacy"
+    dist_naive.keep_last_block_on_gpu = False
+    sim_naive = simulate_trace_offload(tr_fsdp, h200_cluster, dist_naive)
+    ap_naive = sim_naive.access_profile
+    assert ap_naive is not None
+    assert ap_naive.filtered_small_tensor_count == 0
+    assert ap_naive.tensor_size_min_mb < 1.0
+    assert ap_naive.tensor_dma_ops_per_sec_per_node > ap.tensor_dma_ops_per_sec_per_node
+
+    # 3. Megatron PP > 1 (1F1B interleaved) has much higher R/W turnaround Hz and lower DRAM Row-Hit than PP == 1
+    dist_pp = DistributedConfig(
+        framework="megatron",
+        tp_size=2,
+        pp_size=2,
+        cp_size=2,
+        ep_size=8,
+        activation_strategy="ddr_offload_fp8",
+    )
+    tr_pp = trace_symbolic_dryrun(deepseek_v4_flash, h200_cluster, dist_pp)
+    sim_pp = simulate_trace_offload(tr_pp, h200_cluster, dist_pp)
+    ap_pp = sim_pp.access_profile
+    assert ap_pp is not None
+    assert ap_pp.rw_turnaround_hz_per_gpu > ap.rw_turnaround_hz_per_gpu * 5.0
+    assert ap_pp.estimated_dram_row_hit_pct < ap.estimated_dram_row_hit_pct
+

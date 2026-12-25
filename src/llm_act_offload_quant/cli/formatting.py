@@ -53,9 +53,13 @@ def format_ddr_report(rep: DDRRequirementsReport) -> str:
         f"  Step Time: {rep.final_step_time_ms:.1f} ms (Stall: {rep.total_offload_stall_per_step_ms:.1f} ms, "
         f"Slowdown: +{rep.step_slowdown_vs_base_pct:.2f}%) | MFU: {rep.mfu_pct:.2f}% | Tput: {rep.tokens_per_sec:,.0f} tok/s",
         "",
-        "[4. Granularity, Latency, Endurance & RAS]",
-        f"  DMA Chunk: {rep.dma_chunk_size_mb:.1f} MB | Node DMA OPS: {rep.dma_ops_per_sec_per_node:,.0f}/s | "
-        f"Min Prefetch Depth: {rep.min_prefetch_depth_layers} | Max P99 Jitter: {rep.max_tolerable_tail_latency_ms:.3f} ms",
+        "[4. Access Granularity, Burstiness, Latency, Endurance & RAS]",
+        f"  Macro Layer Chunk / Micro Tensor Avg: {rep.dma_chunk_size_mb:.1f} MB / {rep.avg_write_size_per_tensor_mb:.2f} MB "
+        f"| Burst/Avg Write Ratio: {(rep.req_d2h_bw_per_gpu_gb_s / max(rep.avg_write_gb_s_per_gpu, 1e-6)) if rep.avg_write_gb_s_per_gpu > 0 else 0.0:.2f}x",
+        f"  Node Layer DMA OPS: {rep.dma_ops_per_sec_per_node:,.0f}/s | R/W Pattern: "
+        f"{'Interleaved 1F1B (tWTR mixed)' if a.pp_size > 1 else 'Phase-Separated Sequential (Fwd Write -> Bwd Read)'}",
+        f"  Min Prefetch Depth: {rep.min_prefetch_depth_layers} layers | Max P99 Jitter: {rep.max_tolerable_tail_latency_ms:.3f} ms "
+        f"| Page/Bus Target: {'1GB' if rep.dma_chunk_size_mb >= 512.0 else '2MB'} HugePages, PCIe MPS=512B/MRRS=4KB",
         f"  Sustained Node Write: {rep.node_write_bw_sustained_gb_s:.1f} GB/s ({rep.node_tbw_per_day:,.1f} TBW/day/node, "
         f"{rep.dimm_tbw_per_day:,.1f} TBW/day/DIMM)",
         f"  Cluster DDR: {rep.cluster_total_ddr_tb:.1f} TB | RAS Tier: {rep.recommended_ras_tier}",

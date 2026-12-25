@@ -85,6 +85,44 @@ class LayerStreamSummary:
 
 
 @dataclass
+class WorkloadAccessProfile:
+    """Memory access granularity, DMA burstiness, slab bucketing, and locality profile."""
+
+    # Micro per-tensor DMA transfer granularity (MB)
+    offloaded_tensor_count: int = 0
+    tensor_size_min_mb: float = 0.0
+    tensor_size_p50_mb: float = 0.0
+    tensor_size_p90_mb: float = 0.0
+    tensor_size_max_mb: float = 0.0
+    tensor_size_mean_mb: float = 0.0
+    # Small-tensor filtering (<1 MiB threshold) vs non-offloadable HBM metadata (LSE / router logits)
+    filtered_small_tensor_count: int = 0
+    filtered_small_tensor_mb: float = 0.0
+    hbm_pinned_meta_count: int = 0
+    hbm_pinned_meta_mb: float = 0.0
+    # Macro per-layer (_OffloadGroup) transfer granularity (MB)
+    layer_group_min_mb: float = 0.0
+    layer_group_mean_mb: float = 0.0
+    layer_group_max_mb: float = 0.0
+    layer_heterogeneity_ratio: float = 1.0
+    # DMA IOPS, Burstiness & R/W Turnaround
+    layer_dma_ops_per_sec_per_gpu: float = 0.0
+    tensor_dma_ops_per_sec_per_gpu: float = 0.0
+    tensor_dma_ops_per_sec_per_node: float = 0.0
+    burst_to_avg_write_ratio: float = 0.0
+    rw_turnaround_hz_per_gpu: float = 0.0
+    # Streaming locality, PCIe TLP/DMA efficiency & DRAM Row-Buffer hit rate
+    contiguous_streaming_pct: float = 100.0
+    pcie_dma_efficiency_pct: float = 0.0
+    estimated_dram_row_hit_pct: float = 0.0
+    recommended_page_alignment: str = "2MB HugePages + 64B Cacheline Alignment"
+    # Payload size distribution buckets & heterogeneous layer breakdown
+    size_bucket_counts: dict[str, int] = field(default_factory=dict)
+    size_bucket_bytes_pct: dict[str, float] = field(default_factory=dict)
+    layer_type_breakdown: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+@dataclass
 class TraceOffloadReport:
     """Complete trace-driven DDR offload bandwidth, capacity, and 3-stream timeline report."""
 
@@ -130,6 +168,7 @@ class TraceOffloadReport:
     compute_bound_ops_pct: float = 0.0
     comm_latency_bound_ops_pct: float = 0.0
     dag_driven_comm_overlap: bool = False
+    access_profile: WorkloadAccessProfile | None = None
     layer_summaries: list[LayerStreamSummary] = field(default_factory=list)
     events: list[StreamEvent] = field(default_factory=list)
 
@@ -216,13 +255,13 @@ def _quantized_transfer_bytes(
     return int(round(act.nbytes * (raw_dtype_b / float(max(1, act.dtype_bytes)))))
 
 
-def _select_offload_bytes_for_layer(
+def _select_offload_details_for_layer(
     layer: LayerTrace,
     dist: DistributedConfig,
     *,
     is_last_block: bool = False,
-) -> tuple[int, int, int, int]:
-    """Return `(offload_dma_bytes, hbm_retained_bytes, pinned_pool_bytes, offloaded_tensor_count)`."""
+) -> tuple[int, int, int, list[int], int, int, int, int]:
+    """Return `(offload_dma_bytes, hbm_retained_bytes, pinned_pool_bytes, offloaded_sizes, small_cnt, small_bytes, meta_cnt, meta_bytes)`."""
     gran = dist.resolved_granularity
     offload_on = dist.resolved_offload_enabled and not (is_last_block and dist.keep_last_block_on_gpu)
     use_tt_store = dist.torchtitan_activation_store_mode or dist.remat_policy != "legacy"
@@ -230,11 +269,9 @@ def _select_offload_bytes_for_layer(
     unique_acts = _dedup_saved_activations(layer.saved_activations)
 
     if gran == "none" and dist.remat_policy == "legacy":
-        return 0, sum(a.nbytes for a in unique_acts), 0, 0
+        return 0, sum(a.nbytes for a in unique_acts), 0, [], 0, 0, 0, 0
 
-    # Select retained tensors after rematerialization
     if dist.remat_policy == "default_w13_recomp":
-        # TorchTitan DefaultActivationRematConfig: save everything except `*routed_experts.w13*`
         kept = [
             a for a in unique_acts
             if "routed_experts.w13" not in a.remat_region and "moe_gate_up" not in a.tensor_name
@@ -248,24 +285,204 @@ def _select_offload_bytes_for_layer(
         kept = unique_acts
 
     if not offload_on:
-        return 0, sum(a.nbytes for a in kept), 0, 0
+        return 0, sum(a.nbytes for a in kept), 0, [], 0, 0, 0, 0
 
     off_dma = 0
     hbm_ret = 0
     pinned_pool = 0
-    off_count = 0
+    off_sizes: list[int] = []
+    small_cnt = 0
+    small_bytes = 0
+    meta_cnt = 0
+    meta_bytes = 0
 
     for a in kept:
-        eligible = a.offloadable and (a.nbytes >= min_bytes)
-        if not eligible:
+        if not a.offloadable:
             hbm_ret += a.nbytes
+            meta_cnt += 1
+            meta_bytes += a.nbytes
+            continue
+        if a.nbytes < min_bytes:
+            hbm_ret += a.nbytes
+            small_cnt += 1
+            small_bytes += a.nbytes
             continue
         q_bytes = _quantized_transfer_bytes(a, dist, use_tt_store=use_tt_store)
         off_dma += q_bytes
         pinned_pool += next_power_of_two(q_bytes) if dist.pinned_pool_pow2_rounding else q_bytes
-        off_count += 1
+        off_sizes.append(q_bytes)
 
-    return off_dma, hbm_ret, pinned_pool, off_count
+    return off_dma, hbm_ret, pinned_pool, off_sizes, small_cnt, small_bytes, meta_cnt, meta_bytes
+
+
+def _select_offload_bytes_for_layer(
+    layer: LayerTrace,
+    dist: DistributedConfig,
+    *,
+    is_last_block: bool = False,
+) -> tuple[int, int, int, int]:
+    """Return `(offload_dma_bytes, hbm_retained_bytes, pinned_pool_bytes, offloaded_tensor_count)`."""
+    off_dma, hbm_ret, pinned_pool, off_sizes, _, _, _, _ = _select_offload_details_for_layer(
+        layer, dist, is_last_block=is_last_block
+    )
+    return off_dma, hbm_ret, pinned_pool, len(off_sizes)
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = min(len(sorted_vals) - 1, max(0, int(round((len(sorted_vals) - 1) * q))))
+    return sorted_vals[idx]
+
+
+def _build_workload_access_profile(
+    offloaded_tensor_bytes: list[int],
+    filtered_small_cnt: int,
+    filtered_small_bytes: int,
+    hbm_meta_cnt: int,
+    hbm_meta_bytes: int,
+    ordered_summaries: list[LayerStreamSummary],
+    *,
+    hw: HardwareConfig,
+    dist: DistributedConfig,
+    pp_size: int,
+    wall_s: float,
+    avail_d2h_gpu: float,
+    peak_d2h: float,
+    avg_write_gpu: float,
+) -> WorkloadAccessProfile:
+    """Derive memory access granularity, DMA burstiness, slab buckets, and locality profile."""
+    sizes_mb = sorted(b / MB for b in offloaded_tensor_bytes)
+    n_tensors = len(sizes_mb)
+    total_off_bytes = sum(offloaded_tensor_bytes)
+
+    t_min = sizes_mb[0] if sizes_mb else 0.0
+    t_p50 = _percentile(sizes_mb, 0.50)
+    t_p90 = _percentile(sizes_mb, 0.90)
+    t_max = sizes_mb[-1] if sizes_mb else 0.0
+    t_mean = (sum(sizes_mb) / float(n_tensors)) if n_tensors > 0 else 0.0
+
+    off_layers = [s for s in ordered_summaries if s.offload_act_mb > 0]
+    ly_sizes = [s.offload_act_mb for s in off_layers]
+    ly_min = min(ly_sizes) if ly_sizes else 0.0
+    ly_max = max(ly_sizes) if ly_sizes else 0.0
+    ly_mean = (sum(ly_sizes) / float(len(ly_sizes))) if ly_sizes else 0.0
+    het_ratio = (ly_max / ly_min) if ly_min > 1e-6 else 1.0
+
+    # DMA OPS/s (both D2H write + H2D read directions per microbatch wall time)
+    layer_ops_gpu = (2.0 * len(off_layers)) / max(wall_s, 1e-6) if off_layers else 0.0
+    tensor_ops_gpu = (2.0 * n_tensors) / max(wall_s, 1e-6) if n_tensors > 0 else 0.0
+    tensor_ops_node = tensor_ops_gpu * hw.gpus_per_node
+    burst_ratio = (peak_d2h / max(avg_write_gpu, 1e-6)) if (peak_d2h > 0 and avg_write_gpu > 0) else 0.0
+
+    # R/W turnaround frequency: PP=1 switches twice per microbatch (Fwd Write <-> Bwd Read);
+    # PP > 1 (1F1B) interleaves forward writes and backward reads across layers -> higher tWTR rate
+    if n_tensors == 0:
+        rw_hz = 0.0
+    elif pp_size > 1:
+        rw_hz = float(len(off_layers)) / max(wall_s, 1e-6)
+    else:
+        rw_hz = 2.0 / max(wall_s, 1e-6)
+
+    # Size bucket histogram
+    bucket_defs = [
+        ("<4MB", 0.0, 4.0),
+        ("4-16MB", 4.0, 16.0),
+        ("16-64MB", 16.0, 64.0),
+        ("64-256MB", 64.0, 256.0),
+        ("256MB-1GB", 256.0, 1024.0),
+        (">=1GB", 1024.0, float("inf")),
+    ]
+    bucket_counts = {label: 0 for label, _, _ in bucket_defs}
+    bucket_bytes = {label: 0.0 for label, _, _ in bucket_defs}
+    for sz_b in offloaded_tensor_bytes:
+        sz_mb = sz_b / MB
+        for label, lo, hi in bucket_defs:
+            if lo <= sz_mb < hi:
+                bucket_counts[label] += 1
+                bucket_bytes[label] += float(sz_b)
+                break
+    bucket_pct = {
+        label: round((bucket_bytes[label] / float(total_off_bytes)) * 100.0, 2) if total_off_bytes > 0 else 0.0
+        for label, _, _ in bucket_defs
+    }
+
+    # Contiguous streaming % (>= 1 MiB contiguous storages)
+    large_bytes = sum(b for b in offloaded_tensor_bytes if b >= (1 << 20))
+    contig_pct = (large_bytes / float(total_off_bytes)) * 100.0 if total_off_bytes > 0 else 100.0
+
+    # PCIe TLP & DMA descriptor efficiency:
+    # 512B MPS payload / (512B + 24B TLP+DLLP header) ~= 95.5% ceiling, weighted by descriptor amortization
+    # where S_desc = avail_bw * 10us DMA launch latency (~0.54 MB on PCIe5 54 GB/s)
+    tlp_ceiling = 0.955 if not hw.ddr_is_cxl else 0.90
+    s_desc_bytes = max(65536.0, avail_d2h_gpu * 1e9 * 10e-6)
+    if total_off_bytes > 0:
+        eff_num = sum(b * (b / (b + s_desc_bytes)) for b in offloaded_tensor_bytes)
+        pcie_eff_pct = (eff_num / float(total_off_bytes)) * tlp_ceiling * 100.0
+    else:
+        pcie_eff_pct = 0.0
+
+    # DRAM Row-Buffer Hit Rate: sequential streaming of multi-MB slabs hits ~95% on 8KB DRAM pages;
+    # penalized by small chunks (<4MB) and frequent R/W turnarounds (PP > 1 or FSDP CPU offload)
+    if n_tensors > 0:
+        small_byte_frac = bucket_pct["<4MB"] / 100.0
+        twtr_penalty = 5.5 if (pp_size > 1 or dist.fsdp_cpu_offload) else 1.0
+        cxl_penalty = 6.0 if hw.ddr_is_cxl else 0.0
+        row_hit_pct = max(55.0, min(97.0, 96.0 - 18.0 * small_byte_frac - twtr_penalty - cxl_penalty))
+    else:
+        row_hit_pct = 0.0
+
+    page_rec = (
+        "1GB HugePages (pinned pool >=256MB slabs) + PCIe MPS=512B / MRRS=4KB"
+        if t_p90 >= 256.0
+        else "2MB HugePages (64B cacheline aligned) + PCIe MPS=512B / MRRS=4KB"
+    )
+
+    # Per-layer-type heterogeneity breakdown (e.g., SWA vs CSA vs HCA in DeepSeek-V4)
+    by_type: dict[str, list[LayerStreamSummary]] = {}
+    for s in ordered_summaries:
+        by_type.setdefault(s.layer_type, []).append(s)
+    layer_type_breakdown: dict[str, dict[str, float]] = {}
+    for ltype, items in by_type.items():
+        active_items = [x for x in items if x.offload_act_mb > 0]
+        layer_type_breakdown[ltype] = {
+            "layer_count": float(len(items)),
+            "offloaded_layers": float(len(active_items)),
+            "mean_saved_mb": round(sum(x.saved_act_mb for x in items) / float(len(items)), 2),
+            "mean_offload_mb": round(
+                sum(x.offload_act_mb for x in active_items) / float(len(active_items)), 2
+            ) if active_items else 0.0,
+            "peak_d2h_gb_s": round(max((x.req_d2h_bw_gb_s for x in active_items), default=0.0), 2),
+        }
+
+    return WorkloadAccessProfile(
+        offloaded_tensor_count=n_tensors,
+        tensor_size_min_mb=t_min,
+        tensor_size_p50_mb=t_p50,
+        tensor_size_p90_mb=t_p90,
+        tensor_size_max_mb=t_max,
+        tensor_size_mean_mb=t_mean,
+        filtered_small_tensor_count=filtered_small_cnt,
+        filtered_small_tensor_mb=filtered_small_bytes / MB,
+        hbm_pinned_meta_count=hbm_meta_cnt,
+        hbm_pinned_meta_mb=hbm_meta_bytes / MB,
+        layer_group_min_mb=ly_min,
+        layer_group_mean_mb=ly_mean,
+        layer_group_max_mb=ly_max,
+        layer_heterogeneity_ratio=het_ratio,
+        layer_dma_ops_per_sec_per_gpu=layer_ops_gpu,
+        tensor_dma_ops_per_sec_per_gpu=tensor_ops_gpu,
+        tensor_dma_ops_per_sec_per_node=tensor_ops_node,
+        burst_to_avg_write_ratio=burst_ratio,
+        rw_turnaround_hz_per_gpu=rw_hz,
+        contiguous_streaming_pct=contig_pct,
+        pcie_dma_efficiency_pct=pcie_eff_pct,
+        estimated_dram_row_hit_pct=row_hit_pct,
+        recommended_page_alignment=page_rec,
+        size_bucket_counts=bucket_counts,
+        size_bucket_bytes_pct=bucket_pct,
+        layer_type_breakdown=layer_type_breakdown,
+    )
 
 
 def _compute_exposed_comm_ms(
@@ -355,6 +572,11 @@ def simulate_trace_offload(
     total_retained_bytes_stage = 0
     total_no_opt_act_bytes_stage = 0
     total_offloaded_tensors_stage = 0
+    all_offloaded_tensor_bytes: list[int] = []
+    total_filtered_small_cnt = 0
+    total_filtered_small_bytes = 0
+    total_hbm_meta_cnt = 0
+    total_hbm_meta_bytes = 0
     max_single_layer_offload_bytes = 0
     any_dag_comm = False
 
@@ -363,12 +585,19 @@ def simulate_trace_offload(
     # --- FORWARD PASS (Layer 0 -> L-1) ---
     for idx, ly in enumerate(trace.layers):
         is_last = idx == n_layers - 1
-        off_b, ret_b, pool_b, off_cnt = _select_offload_bytes_for_layer(ly, dist, is_last_block=is_last)
+        off_b, ret_b, pool_b, off_sizes, filt_cnt, filt_b, meta_cnt, meta_b = _select_offload_details_for_layer(
+            ly, dist, is_last_block=is_last
+        )
         total_offload_bytes_stage += off_b
         total_pinned_pool_bytes_stage += pool_b
         total_retained_bytes_stage += ret_b
         total_no_opt_act_bytes_stage += ly.unique_saved_activation_bytes
-        total_offloaded_tensors_stage += off_cnt
+        total_offloaded_tensors_stage += len(off_sizes)
+        all_offloaded_tensor_bytes.extend(off_sizes)
+        total_filtered_small_cnt += filt_cnt
+        total_filtered_small_bytes += filt_b
+        total_hbm_meta_cnt += meta_cnt
+        total_hbm_meta_bytes += meta_b
         max_single_layer_offload_bytes = max(max_single_layer_offload_bytes, off_b)
 
         # Backpressure / ActivationStore free point (Block i freed after Block i+1 forward completes)
@@ -544,6 +773,22 @@ def simulate_trace_offload(
         else 0.0
     )
 
+    access_profile = _build_workload_access_profile(
+        all_offloaded_tensor_bytes,
+        total_filtered_small_cnt,
+        total_filtered_small_bytes,
+        total_hbm_meta_cnt,
+        total_hbm_meta_bytes,
+        ordered_summaries,
+        hw=hw,
+        dist=dist,
+        pp_size=trace.pp_size,
+        wall_s=wall_s,
+        avail_d2h_gpu=avail_d2h_gpu,
+        peak_d2h=peak_d2h,
+        avg_write_gpu=avg_write_gpu,
+    )
+
     # Dual Roofline regime breakdown
     all_ops = [op for ly in trace.layers for op in (*ly.forward_ops, *ly.backward_ops)]
     all_comms = [c for ly in trace.layers for c in (*ly.forward_comms, *ly.backward_comms)]
@@ -604,6 +849,7 @@ def simulate_trace_offload(
         compute_bound_ops_pct=comp_bound_pct,
         comm_latency_bound_ops_pct=comm_lat_pct,
         dag_driven_comm_overlap=any_dag_comm,
+        access_profile=access_profile,
         layer_summaries=ordered_summaries,
         events=events,
     )

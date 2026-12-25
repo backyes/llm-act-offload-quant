@@ -327,6 +327,27 @@ def trace_symbolic_dryrun(
             quantizable=False,
         )
         add_act("pre_attn_norm_out", "attention_norm", (b, s_sp, h), remat_region="attention_norm")
+        add_act(
+            "pre_attn_norm_rstd",
+            "attention_norm",
+            (b, s_sp, 1),
+            t_dtype="fp32",
+            t_bytes=4,
+            offloadable=True,
+            remat_region="attention_norm",
+            quantizable=False,
+        )
+        if model.hc_mult > 1:
+            add_act(
+                "mhc_attn_sinkhorn_weights",
+                "hc_attn_pre",
+                (b, s_sp, model.hc_mult, model.hc_mult),
+                t_dtype="fp32",
+                t_bytes=4,
+                offloadable=True,
+                remat_region="hc_attn_pre",
+                quantizable=False,
+            )
         if model.attn_res_block_size > 0:
             add_act("attn_res_depth_state", "attn_res_agg", (b, s_sp, h), remat_region="attn_res")
 
@@ -723,6 +744,27 @@ def trace_symbolic_dryrun(
         # --- 3. Pre-MLP Norm & mHC Residual (`hc_ffn_pre`) ---
         add_act("mlp_residual_stream", "hc_ffn_pre" if is_dsv4 else "pre_mlp_norm", (b, s_sp, model.hc_mult, h), remat_region="hc_ffn_pre")
         add_act("pre_mlp_norm_out", "ffn_norm", (b, s_sp, h), remat_region="ffn_norm")
+        add_act(
+            "pre_mlp_norm_rstd",
+            "ffn_norm",
+            (b, s_sp, 1),
+            t_dtype="fp32",
+            t_bytes=4,
+            offloadable=True,
+            remat_region="ffn_norm",
+            quantizable=False,
+        )
+        if model.hc_mult > 1:
+            add_act(
+                "mhc_ffn_sinkhorn_weights",
+                "hc_ffn_pre",
+                (b, s_sp, model.hc_mult, model.hc_mult),
+                t_dtype="fp32",
+                t_bytes=4,
+                offloadable=True,
+                remat_region="hc_ffn_pre",
+                quantizable=False,
+            )
 
         # --- 4. MLP / MoE Block ---
         if is_moe_layer:

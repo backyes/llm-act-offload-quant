@@ -434,6 +434,19 @@ def main(argv: list[str] | None = None) -> int:
             f"TotalDMA={sim.total_dma_transfer_ms:.1f} ms | ExposedStall={sim.total_exposed_dma_stall_ms:.2f} ms | "
             f"Overlap={sim.overlap_ratio_pct:.1f}% | Slowdown=+{sim.slowdown_pct:.2f}%"
         )
+        if sim.access_profile is not None:
+            ap = sim.access_profile
+            print(
+                f"Access Granularity: Layer Group Min/Mean/Max={ap.layer_group_min_mb:.0f}/{ap.layer_group_mean_mb:.0f}/{ap.layer_group_max_mb:.0f} MB "
+                f"(Het={ap.layer_heterogeneity_ratio:.2f}x) | Micro Tensor Min/P50/P90/Max="
+                f"{ap.tensor_size_min_mb:.1f}/{ap.tensor_size_p50_mb:.1f}/{ap.tensor_size_p90_mb:.1f}/{ap.tensor_size_max_mb:.1f} MB"
+            )
+            print(
+                f"Workload I/O Dynamics: Tensor DMA={ap.tensor_dma_ops_per_sec_per_gpu:.0f} ops/s/GPU "
+                f"({ap.tensor_dma_ops_per_sec_per_node:.0f}/node) | Burst/Avg={ap.burst_to_avg_write_ratio:.2f}x | "
+                f"R/W Turnaround={ap.rw_turnaround_hz_per_gpu:.2f} Hz | PCIe DMA Eff={ap.pcie_dma_efficiency_pct:.1f}% | "
+                f"DRAM Row-Hit~{ap.estimated_dram_row_hit_pct:.1f}%"
+            )
 
         if args.show_layer_ops and trace.layers:
             ly = trace.layers[0]
@@ -584,6 +597,19 @@ def main(argv: list[str] | None = None) -> int:
             f"Stall={sim.total_exposed_dma_stall_ms:.2f}ms | Overlap={sim.overlap_ratio_pct:.1f}% | "
             f"Slowdown=+{sim.slowdown_pct:.2f}%"
         )
+        if sim.access_profile is not None:
+            ap = sim.access_profile
+            print(
+                f"Access Granularity: Layer Group Min/Mean/Max={ap.layer_group_min_mb:.0f}/{ap.layer_group_mean_mb:.0f}/{ap.layer_group_max_mb:.0f} MB "
+                f"(Het={ap.layer_heterogeneity_ratio:.2f}x) | Micro Tensor Min/P50/P90/Max="
+                f"{ap.tensor_size_min_mb:.1f}/{ap.tensor_size_p50_mb:.1f}/{ap.tensor_size_p90_mb:.1f}/{ap.tensor_size_max_mb:.1f} MB"
+            )
+            print(
+                f"Workload I/O Dynamics: Tensor DMA={ap.tensor_dma_ops_per_sec_per_gpu:.0f} ops/s/GPU "
+                f"({ap.tensor_dma_ops_per_sec_per_node:.0f}/node) | Burst/Avg={ap.burst_to_avg_write_ratio:.2f}x | "
+                f"R/W Turnaround={ap.rw_turnaround_hz_per_gpu:.2f} Hz | PCIe DMA Eff={ap.pcie_dma_efficiency_pct:.1f}% | "
+                f"DRAM Row-Hit~{ap.estimated_dram_row_hit_pct:.1f}% | Small(<1MiB) Filtered={ap.filtered_small_tensor_count} ({ap.filtered_small_tensor_mb:.1f} MB)"
+            )
         if args.evaluate_tco:
             print(
                 f"Trace-Bridged TCO ({cost.training_tokens_t}T tok): MFU={tco_res.mfu_pct:.2f}% | "

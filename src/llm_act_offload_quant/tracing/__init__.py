@@ -10,6 +10,7 @@ from .stream_simulator import (
     LayerStreamSummary,
     StreamEvent,
     TraceOffloadReport,
+    WorkloadAccessProfile,
     next_power_of_two,
     simulate_trace_offload,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "StreamEvent",
     "TensorMeta",
     "TraceOffloadReport",
+    "WorkloadAccessProfile",
     "calibrate_unique_gemms_on_local_gpu",
     "fake_distributed_world",
     "gemm_shape_utilization",

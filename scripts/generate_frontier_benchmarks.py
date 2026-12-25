@@ -26,6 +26,8 @@ from llm_act_offload_quant.evaluation import (
     evaluate_ddr_requirements,
     evaluate_media_matrix,
 )
+from llm_act_offload_quant.tracing import simulate_trace_offload, trace_symbolic_dryrun
+from llm_act_offload_quant.validation import calibrate_across_scales_and_workloads
 
 
 def run_all_benchmarks() -> None:
@@ -179,6 +181,121 @@ def run_all_benchmarks() -> None:
         b_rows,
     ))
 
+    print("\n==========================================================================")
+    print("6. MEMORY ACCESS GRANULARITY & DDR WORKLOAD DYNAMICS (TRACE-DRIVEN, 256xH200, seq=32K)")
+    print("==========================================================================")
+    g_rows = []
+    for mkey in FRONTIER_MODEL_KEYS:
+        model = clone_preset_model(mkey, seq_len=32768)
+        for fw, strat, tt_store in (
+            ("megatron", "ddr_offload_fp8", False),
+            ("fsdp", "ddr_offload_fp8", True),
+        ):
+            dist = build_recommended_distributed_config(mkey, fw, hw_h200.total_gpus)
+            dist.activation_strategy = strat
+            if tt_store:
+                dist.torchtitan_activation_store_mode = True
+                dist.remat_policy = "default_w13_recomp" if "deepseek_v4" in mkey else "none"
+                dist.keep_last_block_on_gpu = True
+                dist.quantize_block_input = False
+                dist.fp8_blockwise_scale_overhead = True
+                dist.pinned_pool_pow2_rounding = True
+            tr = trace_symbolic_dryrun(model, hw_h200, dist, calibrate_timing=True)
+            sim = simulate_trace_offload(tr, hw_h200, dist)
+            ap = sim.access_profile
+            assert ap is not None
+            g_rows.append([
+                f"{mkey}:{'TT-FSDP' if tt_store else 'Meg-PP'}",
+                f"{ap.layer_group_min_mb:.0f}/{ap.layer_group_mean_mb:.0f}/{ap.layer_group_max_mb:.0f}M",
+                f"{ap.layer_heterogeneity_ratio:.2f}x",
+                f"{ap.tensor_size_min_mb:.1f}/{ap.tensor_size_p50_mb:.1f}/{ap.tensor_size_p90_mb:.1f}/{ap.tensor_size_max_mb:.1f}M",
+                f"{ap.filtered_small_tensor_count}({ap.filtered_small_tensor_mb:.0f}M)",
+                f"{sim.pinned_pool_overhead_ratio:.2f}x",
+                f"{ap.tensor_dma_ops_per_sec_per_gpu:.0f}/{ap.tensor_dma_ops_per_sec_per_node:.0f}",
+                f"{ap.burst_to_avg_write_ratio:.2f}x",
+                f"{ap.rw_turnaround_hz_per_gpu:.1f}Hz",
+                f"{ap.pcie_dma_efficiency_pct:.1f}%",
+                f"{ap.estimated_dram_row_hit_pct:.1f}%",
+            ])
+    print(format_table(
+        [
+            "Model:Mode", "LayerGrp(Min/Avg/Max)", "Het", "Tensor(Min/P50/P90/Max)",
+            "Filt<1M", "Pow2Pool", "DMA_OPS(GPU/Node)", "Burst/Avg", "RW_Hz", "PCIeEff", "RowHit",
+        ],
+        g_rows,
+    ))
+
+    print("\n--- 6B. DeepSeek-V4 Pro & Flash Heterogeneous Layer Breakdown & Slab Buckets (TorchTitan ActivationStore FP8) ---")
+    for mkey in ("deepseek_v4_pro", "deepseek_v4_flash"):
+        model = clone_preset_model(mkey, seq_len=32768)
+        dist = build_recommended_distributed_config(mkey, "fsdp", hw_h200.total_gpus)
+        dist.cp_size = 1
+        dist.activation_strategy = "ddr_offload_fp8"
+        dist.torchtitan_activation_store_mode = True
+        dist.remat_policy = "default_w13_recomp"
+        dist.keep_last_block_on_gpu = True
+        dist.quantize_block_input = False
+        dist.fp8_blockwise_scale_overhead = True
+        dist.pinned_pool_pow2_rounding = True
+        tr = trace_symbolic_dryrun(model, hw_h200, dist, calibrate_timing=True)
+        sim = simulate_trace_offload(tr, hw_h200, dist)
+        ap = sim.access_profile
+        assert ap is not None
+        print(
+            f"\n[{mkey}] HBM: {sim.hbm_peak_no_offload_gb:.1f} -> {sim.hbm_peak_with_offload_gb:.1f} GB | "
+            f"NodeDDR: {sim.req_ddr_cap_per_node_gb:.0f} -> {sim.recommended_node_ddr_gb} GB "
+            f"(Pow2={sim.pinned_pool_overhead_ratio:.2f}x) | PeakD2H={sim.peak_d2h_bw_per_gpu_gb_s:.1f} GB/s | "
+            f"AvgWr={sim.avg_write_gb_s_per_gpu:.1f} GB/s | Slowdown=+{sim.slowdown_pct:.2f}%"
+        )
+        lt_rows = [
+            [
+                ltype,
+                f"{int(st['layer_count'])}",
+                f"{int(st['offloaded_layers'])}",
+                f"{st['mean_saved_mb']:.1f} MB",
+                f"{st['mean_offload_mb']:.1f} MB",
+                f"{st['peak_d2h_gb_s']:.1f} GB/s",
+            ]
+            for ltype, st in ap.layer_type_breakdown.items()
+        ]
+        print(format_table(["LayerType", "Layers", "Offloaded", "MeanSaved", "MeanOffload", "PeakD2H/GPU"], lt_rows))
+        bk_rows = [
+            [bk, str(ap.size_bucket_counts[bk]), f"{ap.size_bucket_bytes_pct[bk]:.2f}%"]
+            for bk in ap.size_bucket_counts
+        ]
+        print(format_table(["SlabBucket", "TensorCount", "BytesShare"], bk_rows))
+
+    print("\n==========================================================================")
+    print("7. DUAL ROOFLINE & MULTI-SCALE CALIBRATION (DeepSeek-V4 Pro/Flash: 8..1024 GPUs x seq 4K/32K x MoE skew)")
+    print("==========================================================================")
+    cal_rows = []
+    for mkey in ("deepseek_v4_pro", "deepseek_v4_flash"):
+        model = clone_preset_model(mkey, seq_len=32768)
+        prof = calibrate_across_scales_and_workloads(
+            model,
+            hw_h200,
+            node_counts=(1, 8, 32, 128),
+            seq_lens=(4096, 32768),
+            skew_factors=(1.0, 1.25),
+            compute_dtypes=("bf16", "fp8"),
+            activation_strategy="ddr_offload_fp8",
+        )
+        cal_rows.append([
+            mkey,
+            str(prof.num_samples),
+            f"{prof.compute_time_scale:.3f}x",
+            f"{prof.comm_exposure_scale:.3f}x",
+            f"{prof.activation_bytes_scale:.3f}x",
+            f"{prof.d2h_bandwidth_scale:.3f}x",
+            f"{prof.pinned_ddr_scale:.3f}x",
+            f"{prof.pre_calibration_mape_pct:.2f}% -> {prof.post_calibration_mape_pct:.2f}%",
+        ])
+    print(format_table(
+        ["Model", "Samples", "CompScale", "CommScale", "ActBytes", "D2H_Scale", "PoolScale", "MAPE(Pre->Post)"],
+        cal_rows,
+    ))
+
 
 if __name__ == "__main__":
     run_all_benchmarks()
+
