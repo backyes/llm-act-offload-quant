@@ -1,5 +1,15 @@
-"""Hardware media, trace-driven bridge, and economic TCO/ROI evaluation subpackage."""
+"""Hardware media, trace-driven bridge, adaptive offload/recompute optimizer, and economic TCO/ROI evaluation subpackage."""
 
+from .adaptive_policy import (
+    AdaptiveOffloadReport,
+    AdaptiveRatioPoint,
+    BandwidthMatrixRow,
+    LayerBandwidthProfile,
+    PolicyEvaluationResult,
+    analyze_bandwidth_matrix,
+    optimize_adaptive_offload_recompute,
+    profile_layer_bandwidth_and_density,
+)
 from .cost_benefit import (
     ALL_STRATEGIES,
     compare_recomp_vs_offload,
@@ -29,8 +39,14 @@ __all__ = [
     "DEFAULT_PANORAMA_FRAMEWORKS",
     "DEFAULT_PANORAMA_HW_KEYS",
     "DEFAULT_PRECISION_RECIPES",
+    "AdaptiveOffloadReport",
+    "AdaptiveRatioPoint",
+    "BandwidthMatrixRow",
+    "LayerBandwidthProfile",
     "MediaTierEvaluation",
     "PanoramaPoint",
+    "PolicyEvaluationResult",
+    "analyze_bandwidth_matrix",
     "compare_recomp_vs_offload",
     "evaluate_ddr_requirements",
     "evaluate_media_matrix",
@@ -38,6 +54,8 @@ __all__ = [
     "evaluate_trace_ddr_and_tco",
     "export_panorama_json",
     "generate_panorama_dataset",
+    "optimize_adaptive_offload_recompute",
+    "profile_layer_bandwidth_and_density",
     "snap_node_ddr_gb",
     "trace_to_architecture_result",
 ]

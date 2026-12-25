@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..core.constants import GIB, MB
 from ..core.schemas import DistributedConfig, HardwareConfig
@@ -31,6 +31,14 @@ from .trace_ir import (
     LayerTrace,
     SavedActivationRecord,
 )
+
+LayerAction = Literal[
+    "keep_hbm",
+    "offload_ddr",
+    "recomp_w13_offload",
+    "recomp_selective",
+    "recomp_full",
+]
 
 _FP8_BLOCKWISE128_BYTES_PER_ELEM = 1.0 + (4.0 / 128.0)  # 1.03125 B/elem
 
@@ -61,7 +69,7 @@ class StreamEvent:
 
 @dataclass
 class LayerStreamSummary:
-    """Trace-derived per-layer timing, activation size, bandwidth, and stall breakdown."""
+    """Trace-derived per-layer timing, activation size, compute density, bandwidth, and stall breakdown."""
 
     layer_idx: int
     layer_type: str
@@ -82,6 +90,10 @@ class LayerStreamSummary:
     bwd_stall_ms: float
     pinned_pool_mb: float = 0.0
     kept_on_gpu_override: bool = False
+    fwd_flops_g: float = 0.0
+    compute_density_gflops_per_mb: float = 0.0
+    recompute_cost_ms: float = 0.0
+    assigned_action: str = "offload_ddr"
 
 
 @dataclass
@@ -255,34 +267,70 @@ def _quantized_transfer_bytes(
     return int(round(act.nbytes * (raw_dtype_b / float(max(1, act.dtype_bytes)))))
 
 
+def _resolve_default_layer_action(dist: DistributedConfig, *, is_last_block: bool) -> LayerAction:
+    """Map uniform `DistributedConfig` settings to a canonical per-layer `LayerAction`."""
+    gran = dist.resolved_granularity
+    offload_on = dist.resolved_offload_enabled and not (is_last_block and dist.keep_last_block_on_gpu)
+    if dist.remat_policy == "default_w13_recomp":
+        return "recomp_w13_offload" if offload_on else "keep_hbm"
+    if dist.remat_policy == "full" or gran == "checkpoint_boundary":
+        return "recomp_full"
+    if gran == "selective_attn_recompute":
+        return "offload_ddr" if offload_on else "recomp_selective"
+    if gran == "none" and dist.remat_policy == "legacy":
+        return "keep_hbm"
+    return "offload_ddr" if offload_on else "keep_hbm"
+
+
 def _select_offload_details_for_layer(
     layer: LayerTrace,
     dist: DistributedConfig,
     *,
     is_last_block: bool = False,
+    action_override: LayerAction | None = None,
 ) -> tuple[int, int, int, list[int], int, int, int, int]:
     """Return `(offload_dma_bytes, hbm_retained_bytes, pinned_pool_bytes, offloaded_sizes, small_cnt, small_bytes, meta_cnt, meta_bytes)`."""
     gran = dist.resolved_granularity
-    offload_on = dist.resolved_offload_enabled and not (is_last_block and dist.keep_last_block_on_gpu)
     use_tt_store = dist.torchtitan_activation_store_mode or dist.remat_policy != "legacy"
     min_bytes = dist.offload_min_bytes if use_tt_store else 0
     unique_acts = _dedup_saved_activations(layer.saved_activations)
 
-    if gran == "none" and dist.remat_policy == "legacy":
-        return 0, sum(a.nbytes for a in unique_acts), 0, [], 0, 0, 0, 0
-
-    if dist.remat_policy == "default_w13_recomp":
-        kept = [
-            a for a in unique_acts
-            if "routed_experts.w13" not in a.remat_region and "moe_gate_up" not in a.tensor_name
-        ]
-    elif dist.remat_policy == "full" or gran == "checkpoint_boundary":
-        ckpts = [a for a in unique_acts if a.remat_kind == "CHECKPOINT_INPUT"]
-        kept = ckpts if ckpts else (unique_acts[:1] if unique_acts else [])
-    elif gran == "selective_attn_recompute":
-        kept = [a for a in unique_acts if not a.recomputable_in_selective_ac]
+    if action_override is not None:
+        if action_override == "keep_hbm":
+            return 0, sum(a.nbytes for a in unique_acts), 0, [], 0, 0, 0, 0
+        if action_override == "recomp_full":
+            ckpts = [a for a in unique_acts if a.remat_kind == "CHECKPOINT_INPUT"]
+            kept = ckpts if ckpts else (unique_acts[:1] if unique_acts else [])
+            return 0, sum(a.nbytes for a in kept), 0, [], 0, 0, 0, 0
+        if action_override == "recomp_selective":
+            kept = [a for a in unique_acts if not a.recomputable_in_selective_ac]
+            return 0, sum(a.nbytes for a in kept), 0, [], 0, 0, 0, 0
+        if action_override == "recomp_w13_offload":
+            kept = [
+                a for a in unique_acts
+                if "routed_experts.w13" not in a.remat_region and "moe_gate_up" not in a.tensor_name
+            ]
+            offload_on = True
+        else:  # "offload_ddr"
+            kept = unique_acts
+            offload_on = True
     else:
-        kept = unique_acts
+        offload_on = dist.resolved_offload_enabled and not (is_last_block and dist.keep_last_block_on_gpu)
+        if gran == "none" and dist.remat_policy == "legacy":
+            return 0, sum(a.nbytes for a in unique_acts), 0, [], 0, 0, 0, 0
+
+        if dist.remat_policy == "default_w13_recomp":
+            kept = [
+                a for a in unique_acts
+                if "routed_experts.w13" not in a.remat_region and "moe_gate_up" not in a.tensor_name
+            ]
+        elif dist.remat_policy == "full" or gran == "checkpoint_boundary":
+            ckpts = [a for a in unique_acts if a.remat_kind == "CHECKPOINT_INPUT"]
+            kept = ckpts if ckpts else (unique_acts[:1] if unique_acts else [])
+        elif gran == "selective_attn_recompute":
+            kept = [a for a in unique_acts if not a.recomputable_in_selective_ac]
+        else:
+            kept = unique_acts
 
     if not offload_on:
         return 0, sum(a.nbytes for a in kept), 0, [], 0, 0, 0, 0
@@ -320,10 +368,11 @@ def _select_offload_bytes_for_layer(
     dist: DistributedConfig,
     *,
     is_last_block: bool = False,
+    action_override: LayerAction | None = None,
 ) -> tuple[int, int, int, int]:
     """Return `(offload_dma_bytes, hbm_retained_bytes, pinned_pool_bytes, offloaded_tensor_count)`."""
     off_dma, hbm_ret, pinned_pool, off_sizes, _, _, _, _ = _select_offload_details_for_layer(
-        layer, dist, is_last_block=is_last_block
+        layer, dist, is_last_block=is_last_block, action_override=action_override
     )
     return off_dma, hbm_ret, pinned_pool, len(off_sizes)
 
@@ -517,12 +566,37 @@ def _compute_exposed_comm_ms(
     return exposed_total, used_dag
 
 
+def _recomp_bwd_multiplier(action: LayerAction, dist: DistributedConfig, *, has_override: bool) -> float:
+    if has_override:
+        if action == "recomp_full":
+            return 1.50
+        if action == "recomp_selective":
+            return 1.16
+        if action == "recomp_w13_offload":
+            return 1.14
+        return 1.0
+    if dist.remat_policy == "default_w13_recomp":
+        return 1.14
+    if dist.remat_policy == "full" or dist.resolved_granularity == "checkpoint_boundary":
+        return 1.50
+    if dist.resolved_granularity == "selective_attn_recompute":
+        return 1.16
+    return 1.0
+
+
 def simulate_trace_offload(
     trace: ExecutionTrace,
     hw: HardwareConfig,
     dist: DistributedConfig,
+    *,
+    layer_policies: dict[int, LayerAction] | None = None,
 ) -> TraceOffloadReport:
-    """Run exact 3-stream (Compute || Comm || DMA) timeline simulation over `ExecutionTrace`."""
+    """Run exact 3-stream (Compute || Comm || DMA) timeline simulation over `ExecutionTrace`.
+
+    When `layer_policies` is provided (`{layer_idx: LayerAction}`), each layer executes its own
+    keep-HBM, DDR-offload, hybrid w13-recomp+offload, selective-AC, or full-recompute policy,
+    enabling cross-layer DMA drain windows during interleaved recompute/offload schedules.
+    """
     avail_ddr_write_gpu = hw.ddr_eff_write_bw_per_node_gb_s / float(hw.gpus_per_node)
     avail_ddr_read_gpu = hw.ddr_eff_read_bw_per_node_gb_s / float(hw.gpus_per_node)
     avail_ddr_mixed_gpu = hw.ddr_eff_mixed_bw_per_node_gb_s / float(hw.gpus_per_node)
@@ -538,17 +612,6 @@ def simulate_trace_offload(
     avail_h2d_gpu = min(ic_eff, ddr_h2d_eff)
     dma_jitter_ms = (hw.ddr_p99_jitter_us / 1000.0) + (0.04 if hw.ddr_is_cxl else 0.015)
 
-    if dist.remat_policy == "default_w13_recomp":
-        recomp_bwd_mult = 1.14
-    elif dist.remat_policy == "full" or dist.resolved_granularity == "checkpoint_boundary":
-        recomp_bwd_mult = 1.50
-    elif dist.resolved_granularity == "selective_attn_recompute":
-        recomp_bwd_mult = 1.16
-    else:
-        recomp_bwd_mult = 1.0
-
-    quant_mult = 1.025 if (dist.resolved_offload_enabled and dist.resolved_offload_dtype_bytes < 2.0) else 1.0
-
     # FSDP2 CPUOffloadPolicy serializes backward parameter copy-in ahead of activation reload
     fsdp_param_copyin_ms = 0.0
     if dist.fsdp_cpu_offload and trace.effective_layers_on_rank > 0 and trace.param_bytes_on_rank > 0:
@@ -560,7 +623,8 @@ def simulate_trace_offload(
 
     t_comp = 0.0
     t_dma_d2h_free = 0.0
-    d2h_finish_times: list[float] = []
+    d2h_finish_by_layer: dict[int, float] = {}
+    active_d2h_queue: list[float] = []
     prefetch_depth = max(1, dist.prefetch_depth)
 
     total_compute_ms = 0.0
@@ -578,15 +642,22 @@ def simulate_trace_offload(
     total_hbm_meta_cnt = 0
     total_hbm_meta_bytes = 0
     max_single_layer_offload_bytes = 0
+    offloaded_layer_count = 0
     any_dag_comm = False
 
     n_layers = len(trace.layers)
+    has_override = layer_policies is not None
+    quant_overhead = 1.025 if dist.resolved_offload_dtype_bytes < 2.0 else 1.0
 
     # --- FORWARD PASS (Layer 0 -> L-1) ---
     for idx, ly in enumerate(trace.layers):
         is_last = idx == n_layers - 1
+        override_act: LayerAction | None = layer_policies.get(ly.layer_idx) if layer_policies is not None else None
+        effective_act: LayerAction = (
+            override_act if override_act is not None else _resolve_default_layer_action(dist, is_last_block=is_last)
+        )
         off_b, ret_b, pool_b, off_sizes, filt_cnt, filt_b, meta_cnt, meta_b = _select_offload_details_for_layer(
-            ly, dist, is_last_block=is_last
+            ly, dist, is_last_block=is_last, action_override=override_act
         )
         total_offload_bytes_stage += off_b
         total_pinned_pool_bytes_stage += pool_b
@@ -598,18 +669,21 @@ def simulate_trace_offload(
         total_filtered_small_bytes += filt_b
         total_hbm_meta_cnt += meta_cnt
         total_hbm_meta_bytes += meta_b
-        max_single_layer_offload_bytes = max(max_single_layer_offload_bytes, off_b)
+        if off_b > 0:
+            max_single_layer_offload_bytes = max(max_single_layer_offload_bytes, off_b)
+            offloaded_layer_count += 1
 
-        # Backpressure / ActivationStore free point (Block i freed after Block i+1 forward completes)
+        # Backpressure / ActivationStore free point (staging buffer slots = prefetch_depth)
         fwd_stall = 0.0
-        if dist.resolved_offload_enabled and off_b > 0 and idx >= prefetch_depth:
-            oldest_done = d2h_finish_times[idx - prefetch_depth]
+        if off_b > 0 and len(active_d2h_queue) >= prefetch_depth:
+            oldest_done = active_d2h_queue.pop(0)
             if oldest_done > t_comp:
                 fwd_stall = oldest_done - t_comp
                 t_comp = oldest_done
                 total_stall_ms += fwd_stall
 
-        fwd_comp_ms = ly.forward_compute_ms * quant_mult
+        layer_quant_mult = quant_overhead if off_b > 0 else 1.0
+        fwd_comp_ms = ly.forward_compute_ms * layer_quant_mult
         fwd_exp_comm_ms, used_dag_f = _compute_exposed_comm_ms(ly.forward_comms, ly.forward_ops)
         any_dag_comm = any_dag_comm or used_dag_f
         fwd_total_comm_ms = ly.forward_comm_ms
@@ -632,12 +706,13 @@ def simulate_trace_offload(
             )
 
         # Enqueue Async D2H Offload of layer's saved activations
-        if dist.resolved_offload_enabled and off_b > 0:
+        if off_b > 0:
             d2h_dur = ((off_b / 1e9) / max(avail_d2h_gpu, 0.1)) * 1000.0 + dma_jitter_ms
             d2h_start = max(t_comp, t_dma_d2h_free)
             d2h_end = d2h_start + d2h_dur
             t_dma_d2h_free = d2h_end
-            d2h_finish_times.append(d2h_end)
+            d2h_finish_by_layer[ly.layer_idx] = d2h_end
+            active_d2h_queue.append(d2h_end)
             total_dma_ms += d2h_dur
             events.append(
                 StreamEvent("dma_d2h", ly.layer_idx, "forward", f"L{ly.layer_idx}_D2H_Offload", d2h_start, d2h_end, off_b)
@@ -646,8 +721,12 @@ def simulate_trace_offload(
             req_d2h_bw = (off_b / 1e9) / eff_win_s
         else:
             d2h_dur = 0.0
-            d2h_finish_times.append(t_comp)
+            d2h_finish_by_layer[ly.layer_idx] = t_comp
             req_d2h_bw = 0.0
+
+        fwd_flops_g = sum(op.flops for op in ly.forward_ops) / 1e9
+        denom_mb = (off_b / MB) if off_b > 0 else max(ly.unique_saved_activation_bytes / MB, 1e-6)
+        comp_density = fwd_flops_g / max(denom_mb, 1e-6)
 
         summaries_by_layer[ly.layer_idx] = LayerStreamSummary(
             layer_idx=ly.layer_idx,
@@ -668,30 +747,46 @@ def simulate_trace_offload(
             fwd_stall_ms=fwd_stall,
             bwd_stall_ms=0.0,
             pinned_pool_mb=pool_b / MB,
-            kept_on_gpu_override=(is_last and dist.keep_last_block_on_gpu),
+            kept_on_gpu_override=(override_act is None and is_last and dist.keep_last_block_on_gpu),
+            fwd_flops_g=fwd_flops_g,
+            compute_density_gflops_per_mb=comp_density,
+            recompute_cost_ms=0.50 * ly.backward_compute_ms,
+            assigned_action=effective_act,
         )
 
     # --- BACKWARD PASS (Layer L-1 -> 0) ---
-    t_dma_h2d_free = t_comp
+    t_fwd_end = t_comp
+    t_dma_h2d_free = t_fwd_end
     bwd_layers = list(reversed(trace.layers))
     h2d_ready_times: dict[int, float] = {}
+    bwd_slot_free_queue: list[float] = []
 
     for pos, ly in enumerate(bwd_layers):
         is_last = pos == 0
-        off_b, _, _, _ = _select_offload_bytes_for_layer(ly, dist, is_last_block=is_last)
-        if dist.resolved_offload_enabled and off_b > 0:
+        override_act = layer_policies.get(ly.layer_idx) if layer_policies is not None else None
+        effective_act = (
+            override_act if override_act is not None else _resolve_default_layer_action(dist, is_last_block=is_last)
+        )
+        off_b, _, _, _ = _select_offload_bytes_for_layer(
+            ly, dist, is_last_block=is_last, action_override=override_act
+        )
+        used_h2d_slot = False
+        if off_b > 0:
             h2d_dur = ((off_b / 1e9) / max(avail_h2d_gpu, 0.1)) * 1000.0 + dma_jitter_ms + fsdp_param_copyin_ms
-            earliest_src = max(t_dma_h2d_free, d2h_finish_times[ly.layer_idx])
             if pos == 0:
                 h2d_ready_times[ly.layer_idx] = t_comp
                 summaries_by_layer[ly.layer_idx].bwd_dma_ms = 0.0
             else:
-                h2d_start = earliest_src
+                slot_ready = (
+                    bwd_slot_free_queue.pop(0) if len(bwd_slot_free_queue) >= prefetch_depth else t_fwd_end
+                )
+                h2d_start = max(t_dma_h2d_free, d2h_finish_by_layer[ly.layer_idx], slot_ready)
                 h2d_end = h2d_start + h2d_dur
                 t_dma_h2d_free = h2d_end
                 h2d_ready_times[ly.layer_idx] = h2d_end
                 total_dma_ms += h2d_dur
                 summaries_by_layer[ly.layer_idx].bwd_dma_ms = h2d_dur
+                used_h2d_slot = True
                 events.append(
                     StreamEvent("dma_h2d", ly.layer_idx, "backward", f"L{ly.layer_idx}_H2D_Prefetch", h2d_start, h2d_end, off_b)
                 )
@@ -705,7 +800,9 @@ def simulate_trace_offload(
             t_comp = ready_t
             total_stall_ms += bwd_stall
 
-        bwd_comp_ms = ly.backward_compute_ms * recomp_bwd_mult * quant_mult
+        recomp_bwd_mult_l = _recomp_bwd_multiplier(effective_act, dist, has_override=has_override)
+        layer_quant_mult = quant_overhead if off_b > 0 else 1.0
+        bwd_comp_ms = ly.backward_compute_ms * recomp_bwd_mult_l * layer_quant_mult
         bwd_exp_comm_ms, used_dag_b = _compute_exposed_comm_ms(ly.backward_comms, ly.backward_ops)
         any_dag_comm = any_dag_comm or used_dag_b
         bwd_total_comm_ms = ly.backward_comm_ms
@@ -714,6 +811,8 @@ def simulate_trace_offload(
         t_comp += bwd_comp_ms + bwd_exp_comm_ms
         total_compute_ms += bwd_comp_ms
         total_exposed_comm_ms += bwd_exp_comm_ms
+        if used_h2d_slot:
+            bwd_slot_free_queue.append(t_comp)
 
         events.append(
             StreamEvent("compute", ly.layer_idx, "backward", f"L{ly.layer_idx}_Bwd_Compute", start_b, start_b + bwd_comp_ms)
@@ -731,7 +830,7 @@ def simulate_trace_offload(
         sm.bwd_compute_ms = bwd_comp_ms
         sm.bwd_exposed_comm_ms = bwd_exp_comm_ms
         sm.bwd_stall_ms = bwd_stall
-        if dist.resolved_offload_enabled and off_b > 0:
+        if off_b > 0:
             bwd_win_s = max(((bwd_comp_ms + bwd_exp_comm_ms) * dist.overlap_efficiency) / 1000.0, 1e-6)
             sm.req_h2d_bw_gb_s = (off_b / 1e9) / bwd_win_s
 
@@ -741,10 +840,14 @@ def simulate_trace_offload(
     inflight = trace.in_flight_microbatches_peak
     base_hbm_gb = (trace.param_bytes_on_rank + trace.grad_bytes_on_rank + trace.optimizer_bytes_on_rank) / GIB + 3.0
     hbm_act_no_opt_gb = (total_no_opt_act_bytes_stage * inflight) / GIB
-    staging_gb = (min(prefetch_depth, len(trace.layers)) * max_single_layer_offload_bytes) / GIB if dist.resolved_offload_enabled else 0.0
+    staging_gb = (
+        (min(prefetch_depth, offloaded_layer_count) * max_single_layer_offload_bytes) / GIB
+        if total_offload_bytes_stage > 0
+        else 0.0
+    )
     hbm_act_with_off_gb = (total_retained_bytes_stage * inflight) / GIB + staging_gb
 
-    ddr_act_net_gpu_gb = (total_offload_bytes_stage * inflight) / GIB if dist.resolved_offload_enabled else 0.0
+    ddr_act_net_gpu_gb = (total_offload_bytes_stage * inflight) / GIB if total_offload_bytes_stage > 0 else 0.0
     if dist.pinned_pool_pow2_rounding and total_offload_bytes_stage > 0:
         pool_ratio = total_pinned_pool_bytes_stage / float(total_offload_bytes_stage)
         req_ddr_gpu_gb = ((total_pinned_pool_bytes_stage * inflight) / GIB) * 1.05
@@ -765,7 +868,7 @@ def simulate_trace_offload(
     mb_base_ms = total_compute_ms + total_exposed_comm_ms
     mb_wall_ms = t_comp
     wall_s = max(mb_wall_ms / 1000.0, 1e-6)
-    avg_write_gpu = (total_offload_bytes_stage / 1e9) / wall_s if dist.resolved_offload_enabled else 0.0
+    avg_write_gpu = (total_offload_bytes_stage / 1e9) / wall_s if total_offload_bytes_stage > 0 else 0.0
     avg_read_gpu = avg_write_gpu
     avg_tensor_mb = (
         (total_offload_bytes_stage / MB) / float(total_offloaded_tensors_stage)

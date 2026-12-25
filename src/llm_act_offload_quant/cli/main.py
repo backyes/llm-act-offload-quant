@@ -24,12 +24,14 @@ from ..catalog import (
 )
 from ..core.constants import FRONTIER_MODEL_KEYS
 from ..evaluation import (
+    analyze_bandwidth_matrix,
     compare_recomp_vs_offload,
     evaluate_ddr_requirements,
     evaluate_media_matrix,
     evaluate_trace_ddr_and_tco,
     export_panorama_json,
     generate_panorama_dataset,
+    optimize_adaptive_offload_recompute,
 )
 from ..tracing import (
     resolve_dsv4_flavor_and_preset,
@@ -239,6 +241,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--seq-lens", default="4096,32768", help="Comma-separated seq lengths for calibration sweep")
     p_val.add_argument("--skew-factors", default="1.0,1.25", help="Comma-separated MoE skew factors for calibration sweep")
     p_val.add_argument("--export-profile", default=None, help="Write fitted CalibrationProfile JSON to file")
+
+    p_opt = sub.add_parser(
+        "optimize-offload",
+        help="Analyze per-layer bandwidth/compute-density & solve adaptive offload/recompute ratio across chips and parallelisms",
+    )
+    add_common(p_opt)
+    p_opt.add_argument(
+        "--strategy",
+        default="ddr_offload_fp8",
+        choices=["ddr_offload_bf16", "ddr_offload_fp8", "ddr_offload_fp4"],
+    )
+    p_opt.add_argument("--respect-ddr-cap", action="store_true", help="Enforce physical node DDR capacity budget")
+    p_opt.add_argument("--no-keep-hbm", action="store_true", help="Disable keep_hbm headroom allocation (pure offload/recompute split)")
+    p_opt.add_argument("--no-w13-hybrid", action="store_true", help="Disable hybrid w13-recomp+offload tier")
+    p_opt.add_argument("--show-layers", action="store_true", help="Print per-layer compute density, req D2H BW, and assigned action")
+    p_opt.add_argument("--show-curve", action="store_true", help="Print 0%->100% Offload-vs-Recompute ratio throughput curve")
+    p_opt.add_argument("--matrix", action="store_true", help="Run cross-chip x cross-parallelism x policy bandwidth matrix")
+    p_opt.add_argument("--models", default="kimi_k3,deepseek_v4_pro,deepseek_v4_flash,glm_54", help="Comma-separated models for --matrix")
+    p_opt.add_argument(
+        "--hws",
+        default="h100_pcie5_ddr5_5600,h200_pcie5_ddr5_6400,b200_pcie6_mrdimm8800,gb200_nvl_c2c_lpddr5x",
+        help="Comma-separated hardware presets for --matrix",
+    )
+    p_opt.add_argument("--frameworks", default="fsdp,megatron", help="Comma-separated frameworks for --matrix")
 
     return parser
 
@@ -660,6 +686,157 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2))
         else:
             print(rep.format_markdown())
+        return 0
+
+    if args.command == "optimize-offload":
+        if args.matrix:
+            mkeys = tuple(x.strip() for x in args.models.split(",") if x.strip())
+            hkeys = tuple(x.strip() for x in args.hws.split(",") if x.strip())
+            fws = tuple(x.strip() for x in args.frameworks.split(",") if x.strip())
+            m_rows = analyze_bandwidth_matrix(
+                model_keys=mkeys,
+                hw_keys=hkeys,
+                frameworks=fws,
+                seq_len=args.seq_len or 32768,
+                num_nodes=args.num_nodes,
+                offload_strategy=args.strategy,
+                compute_dtype=args.compute_dtype,
+                respect_ddr_capacity=args.respect_ddr_cap,
+                allow_keep_hbm=not args.no_keep_hbm,
+            )
+            if args.json:
+                print(json.dumps([dataclasses.asdict(r) for r in m_rows], indent=2))
+                return 0
+            print(
+                f"=== Cross-Chip x Cross-Parallelism Bandwidth & Adaptive Offload/Recompute Matrix "
+                f"({args.compute_dtype.upper()} compute | {args.strategy} | seq={args.seq_len or 32768}) ==="
+            )
+            tbl = [
+                [
+                    r.model_key,
+                    r.hw_key.split("_")[0].upper(),
+                    f"{r.framework}({r.topology})",
+                    f"{r.avail_d2h_gb_s:.0f}",
+                    f"{r.all_off_peak_d2h_gb_s:.0f}",
+                    f"{r.all_off_mfu_pct:.2f}%",
+                    f"{r.all_recomp_mfu_pct:.2f}%",
+                    f"{r.density_thresh_offload_pct:.0f}%/{r.density_thresh_mfu_pct:.2f}%",
+                    f"{r.adaptive_keep_hbm_pct:.0f}/{r.adaptive_offload_pct:.0f}{'w13' if r.adaptive_w13_hybrid_pct > 0 else ''}/{r.adaptive_recomp_pct:.0f}%",
+                    f"{r.adaptive_mfu_pct:.2f}%",
+                    f"{r.adaptive_vs_all_off_pct:+.1f}%/{r.adaptive_vs_all_recomp_pct:+.1f}%",
+                ]
+                for r in m_rows
+            ]
+            print(format_table(
+                [
+                    "Model", "Chip", "Parallelism", "AvailD2H", "PeakD2H",
+                    "AllOff MFU", "AllRec MFU", "Thresh(Off/MFU)",
+                    "Adapt(HBM/Off/Rec)", "Adapt MFU", "Gain(vsOff/vsRec)",
+                ],
+                tbl,
+            ))
+            return 0
+
+        model, hw, dist, _ = _resolve_model_hw_dist(args)
+        rep = optimize_adaptive_offload_recompute(
+            model,
+            hw,
+            dist,
+            respect_ddr_capacity=args.respect_ddr_cap,
+            allow_keep_hbm=not args.no_keep_hbm,
+            allow_w13_hybrid=not args.no_w13_hybrid,
+        )
+        if args.json:
+            print(json.dumps(dataclasses.asdict(rep), indent=2))
+            return 0
+
+        print(
+            f"=== Layer-Aware Bandwidth & Adaptive Offload/Recompute Report: {rep.model_name} ===\n"
+            f"Platform: {rep.gpu_name} ({rep.interconnect_type}) | {rep.framework.upper()} ({rep.topology_summary}) | "
+            f"Compute={rep.compute_dtype.upper()} / Offload={rep.offload_dtype.upper()}\n"
+            f"Avail Link BW (D2H/H2D): {rep.avail_d2h_bw_per_gpu_gb_s:.1f} / {rep.avail_h2d_bw_per_gpu_gb_s:.1f} GB/s/GPU | "
+            f"HBM Budget: {rep.hbm_budget_gb:.1f} GB | Node DDR Budget: {rep.ddr_budget_node_gb:.0f} GB "
+            f"({'ENFORCED' if rep.respect_ddr_capacity else 'UNCONSTRAINED'})"
+        )
+        print("\n--- 1. Per-Layer-Type Compute Density & All-Layer Offload Bandwidth Profile ---")
+        lt_rows = [
+            [
+                ltype,
+                str(int(st["layer_count"])),
+                f"{st['mean_fwd_flops_g']:.0f} GF",
+                f"{st['mean_offload_mb']:.0f} MB",
+                f"{st['mean_compute_density_gflops_per_mb']:.2f} GF/MB",
+                f"{st['mean_req_d2h_gb_s']:.1f} GB/s",
+                f"{st['mean_recompute_cost_ms']:.1f} ms",
+                f"{st['mean_offload_value_ms_per_gb']:.2f} ms/GB",
+                f"{st['hideable_pct']:.0f}%",
+            ]
+            for ltype, st in rep.layer_type_summary.items()
+        ]
+        print(format_table(
+            ["LayerType", "Count", "FwdFLOPs", "OffloadMB", "Density", "ReqD2H", "RecompMs", "OffValue", "Hideable"],
+            lt_rows,
+        ))
+
+        print("\n--- 2. Policy Comparison: All-Offload vs All-Recomp vs Density-Threshold vs Adaptive-Optimal ---")
+        p_rows = []
+        for pname in ("all_offload", "all_recomp", "density_threshold", "adaptive_optimal"):
+            pr = rep.policies[pname]
+            p_rows.append([
+                pname,
+                f"{pr.keep_hbm_pct:.1f}%/{pr.offload_pct:.1f}%/{pr.recomp_pct:.1f}%",
+                f"{pr.microbatch_wall_ms:.1f}ms",
+                f"{pr.total_exposed_dma_stall_ms:.1f}ms",
+                f"{pr.hbm_peak_gb:.1f}G",
+                f"{pr.req_ddr_cap_per_node_gb:.0f}G",
+                f"{pr.peak_d2h_bw_per_gpu_gb_s:.1f}",
+                f"{pr.mfu_pct:.2f}%",
+                f"{pr.speedup_vs_all_offload_pct:+.2f}%",
+                f"{pr.speedup_vs_all_recomp_pct:+.2f}%",
+            ])
+        print(format_table(
+            ["Policy", "HBM/Off/Rec(%)", "Wall(1MB)", "DMAStall", "HBM", "NodeDDR", "PeakD2H", "MFU", "vsAllOff", "vsAllRec"],
+            p_rows,
+        ))
+        print(f"Adaptive Action by Layer Type: {rep.policies['adaptive_optimal'].action_by_layer_type}")
+        for ins in rep.insights:
+            print(f"- {ins}")
+
+        if args.show_curve:
+            print("\n--- 3. Offload-vs-Recompute Ratio Throughput Trade-Off Curve ---")
+            c_rows = [
+                [
+                    f"{pt.actual_offload_pct:.1f}%",
+                    f"{pt.actual_recomp_pct:.1f}%",
+                    f"{pt.microbatch_wall_ms:.1f}ms",
+                    f"{pt.exposed_dma_stall_ms:.1f}ms",
+                    f"{pt.mfu_pct:.2f}%",
+                    f"{pt.tokens_per_sec:,.0f}",
+                    f"{pt.hbm_peak_gb:.1f}G",
+                    f"{pt.req_ddr_cap_per_node_gb:.0f}G",
+                ]
+                for pt in rep.ratio_curve
+            ]
+            print(format_table(["Offload%", "Recomp%", "Wall(1MB)", "DMAStall", "MFU", "Tok/s", "HBM", "NodeDDR"], c_rows))
+
+        if args.show_layers:
+            print("\n--- 4. Per-Layer Profile & Adaptive Assignment ---")
+            adp_acts = rep.policies["adaptive_optimal"].layer_actions
+            l_rows = [
+                [
+                    f"L{p.layer_idx}",
+                    p.layer_type,
+                    f"{p.offload_act_mb:.0f}MB",
+                    f"{p.compute_density_gflops_per_mb:.2f}",
+                    f"{p.req_d2h_bw_gb_s:.1f}",
+                    f"{p.bw_margin_gb_s:+.1f}",
+                    f"{p.offload_value_ms_per_gb:.2f}",
+                    adp_acts.get(p.layer_idx, "offload_ddr"),
+                ]
+                for p in rep.layer_profiles
+            ]
+            print(format_table(["Layer", "Type", "OffMB", "GF/MB", "ReqD2H", "Margin", "ms/GB", "AdaptiveAction"], l_rows))
+
         return 0
 
     return 1

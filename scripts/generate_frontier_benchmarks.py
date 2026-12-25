@@ -22,9 +22,11 @@ from llm_act_offload_quant.catalog import (
 from llm_act_offload_quant.cli.formatting import format_table
 from llm_act_offload_quant.core.constants import FRONTIER_MODEL_KEYS
 from llm_act_offload_quant.evaluation import (
+    analyze_bandwidth_matrix,
     compare_recomp_vs_offload,
     evaluate_ddr_requirements,
     evaluate_media_matrix,
+    optimize_adaptive_offload_recompute,
 )
 from llm_act_offload_quant.tracing import simulate_trace_offload, trace_symbolic_dryrun
 from llm_act_offload_quant.validation import calibrate_across_scales_and_workloads
@@ -295,7 +297,84 @@ def run_all_benchmarks() -> None:
         cal_rows,
     ))
 
+    print("\n==========================================================================")
+    print("8. MULTI-CHIP x PARALLELISM x PER-LAYER BANDWIDTH & ADAPTIVE OFFLOAD/RECOMPUTE OPTIMIZATION")
+    print("==========================================================================")
+    print("\n--- 8A. Cross-Chip x Cross-Parallelism Matrix (BF16 Offload & FP8 Offload, Pure Offload/Recompute Split) ---")
+    for strat_label, strat_key, mkeys in (
+        ("BF16 Offload (Bandwidth-Stressed Regime)", "ddr_offload_bf16", ("deepseek_v4_pro", "kimi_k3", "glm_54")),
+        ("FP8 Offload (High-Act-Ratio Regime)", "ddr_offload_fp8", ("deepseek_v4_pro", "deepseek_v4_flash")),
+    ):
+        print(f"\n[{strat_label}]")
+        m_rows = analyze_bandwidth_matrix(
+            model_keys=mkeys,
+            hw_keys=("h100_pcie5_ddr5_5600", "h200_pcie5_ddr5_6400", "b200_pcie6_mrdimm8800", "gb200_nvl_c2c_lpddr5x"),
+            frameworks=("fsdp", "megatron"),
+            seq_len=32768,
+            num_nodes=32,
+            offload_strategy=strat_key,
+            allow_keep_hbm=False,
+        )
+        tbl = [
+            [
+                r.model_key,
+                r.hw_key.split("_")[0].upper(),
+                f"{r.framework}({r.topology})",
+                f"{r.avail_d2h_gb_s:.0f}",
+                f"{r.all_off_peak_d2h_gb_s:.0f}",
+                f"{r.all_off_mfu_pct:.2f}%",
+                f"{r.all_recomp_mfu_pct:.2f}%",
+                f"{r.density_thresh_offload_pct:.0f}%/{r.density_thresh_mfu_pct:.2f}%",
+                f"{r.adaptive_offload_pct:.0f}%{'w13' if r.adaptive_w13_hybrid_pct > 0 else ''}/{r.adaptive_recomp_pct:.0f}%",
+                f"{r.adaptive_mfu_pct:.2f}%",
+                f"{r.adaptive_vs_all_off_pct:+.1f}%/{r.adaptive_vs_all_recomp_pct:+.1f}%",
+                f"{r.adaptive_node_ddr_gb:.0f}G",
+            ]
+            for r in m_rows
+        ]
+        print(format_table(
+            [
+                "Model", "Chip", "Parallelism", "Avail", "PeakD2H",
+                "AllOff", "AllRec", "Thresh(O/MFU)", "Adapt(O/R)", "AdaptMFU", "Gain(vO/vR)", "AdaptDDR",
+            ],
+            tbl,
+        ))
+
+    print("\n--- 8B. HBM-Headroom-Aware Adaptive Optimization (Keep-HBM + Offload + Recompute on H200 & B200) ---")
+    hb_rows = []
+    for mkey, hw_key, fw, strat in (
+        ("deepseek_v4_pro", "h200_pcie5_ddr5_6400", "megatron", "ddr_offload_bf16"),
+        ("deepseek_v4_flash", "h200_pcie5_ddr5_6400", "fsdp", "ddr_offload_fp8"),
+        ("deepseek_v4_flash", "b200_pcie6_mrdimm8800", "megatron", "ddr_offload_fp8"),
+        ("kimi_k3", "b200_pcie6_mrdimm8800", "megatron", "ddr_offload_bf16"),
+        ("glm_54", "h200_pcie5_ddr5_6400", "fsdp", "ddr_offload_bf16"),
+    ):
+        model = clone_preset_model(mkey, seq_len=32768)
+        hw_i = clone_preset_hw(hw_key, num_nodes=32)
+        dist_i = build_recommended_distributed_config(mkey, fw, hw_i.total_gpus)
+        dist_i.activation_strategy = strat
+        rep_i = optimize_adaptive_offload_recompute(model, hw_i, dist_i, allow_keep_hbm=True)
+        p_off = rep_i.policies["all_offload"]
+        p_rec = rep_i.policies["all_recomp"]
+        p_adp = rep_i.policies["adaptive_optimal"]
+        hb_rows.append([
+            f"{mkey}:{hw_key.split('_')[0].upper()}:{fw.upper()}",
+            strat.replace("ddr_offload_", "").upper(),
+            f"{p_adp.keep_hbm_pct:.0f}%/{p_adp.offload_pct:.0f}%/{p_adp.recomp_pct:.0f}%",
+            f"{p_off.mfu_pct:.2f}%",
+            f"{p_rec.mfu_pct:.2f}%",
+            f"{p_adp.mfu_pct:.2f}%",
+            f"{p_adp.speedup_vs_all_offload_pct:+.1f}%/{p_adp.speedup_vs_all_recomp_pct:+.1f}%",
+            f"{p_adp.hbm_peak_gb:.0f}/{hw_i.gpu_hbm_gb:.0f}G",
+            f"{p_adp.req_ddr_cap_per_node_gb:.0f}G",
+        ])
+    print(format_table(
+        ["Scenario", "OffDT", "Keep/Off/Rec", "AllOff", "AllRec", "AdaptMFU", "Gain(vO/vR)", "HBM", "NodeDDR"],
+        hb_rows,
+    ))
+
 
 if __name__ == "__main__":
     run_all_benchmarks()
+
 

@@ -7,6 +7,7 @@ from .op_cost_model import (
     gemm_shape_utilization,
 )
 from .stream_simulator import (
+    LayerAction,
     LayerStreamSummary,
     StreamEvent,
     TraceOffloadReport,
@@ -47,6 +48,7 @@ __all__ = [
     "ComputeOpRecord",
     "DriverBackend",
     "ExecutionTrace",
+    "LayerAction",
     "LayerStreamSummary",
     "LayerTrace",
     "PhaseType",

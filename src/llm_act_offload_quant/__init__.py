@@ -58,8 +58,14 @@ from .distributed import (
 )
 from .evaluation import (
     ALL_STRATEGIES,
+    AdaptiveOffloadReport,
+    AdaptiveRatioPoint,
+    BandwidthMatrixRow,
+    LayerBandwidthProfile,
     MediaTierEvaluation,
     PanoramaPoint,
+    PolicyEvaluationResult,
+    analyze_bandwidth_matrix,
     compare_recomp_vs_offload,
     evaluate_ddr_requirements,
     evaluate_media_matrix,
@@ -67,6 +73,8 @@ from .evaluation import (
     evaluate_trace_ddr_and_tco,
     export_panorama_json,
     generate_panorama_dataset,
+    optimize_adaptive_offload_recompute,
+    profile_layer_bandwidth_and_density,
     trace_to_architecture_result,
 )
 from .modeling import (
@@ -83,6 +91,7 @@ from .tracing import (
     CommRooflinePoint,
     ComputeOpRecord,
     ExecutionTrace,
+    LayerAction,
     LayerStreamSummary,
     LayerTrace,
     RooflineOpCostModel,
@@ -114,13 +123,16 @@ from .validation import (
     compare_trace_vs_analytical,
 )
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "ALL_STRATEGIES",
     "ANALYZER_REGISTRY",
     "FRONTIER_MODEL_KEYS",
+    "AdaptiveOffloadReport",
+    "AdaptiveRatioPoint",
     "ArchitectureAnalysisResult",
+    "BandwidthMatrixRow",
     "BaseDistributedAnalyzer",
     "CalibrationProfile",
     "CalibrationSample",
@@ -135,7 +147,9 @@ __all__ = [
     "ExecutionTrace",
     "FSDPAnalyzer",
     "HardwareConfig",
+    "LayerAction",
     "LayerActivationBreakdown",
+    "LayerBandwidthProfile",
     "LayerStreamSummary",
     "LayerTrace",
     "MediaTierEvaluation",
@@ -143,6 +157,7 @@ __all__ = [
     "MetricDelta",
     "ModelConfig",
     "PanoramaPoint",
+    "PolicyEvaluationResult",
     "RematPolicyType",
     "RooflineOpCostModel",
     "SavedActivationRecord",
@@ -154,6 +169,7 @@ __all__ = [
     "TraceValidationReport",
     "WorkloadAccessProfile",
     "analyze_architecture",
+    "analyze_bandwidth_matrix",
     "analyze_deepspeed",
     "analyze_fsdp",
     "analyze_megatron",
@@ -193,6 +209,8 @@ __all__ = [
     "model_config_from_hf_json",
     "model_config_to_hf_dict",
     "next_power_of_two",
+    "optimize_adaptive_offload_recompute",
+    "profile_layer_bandwidth_and_density",
     "register_analyzer",
     "resolve_dsv4_flavor_and_preset",
     "run_torchtitan_dsv4_trace",

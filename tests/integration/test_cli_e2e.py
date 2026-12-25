@@ -139,3 +139,38 @@ def test_cli_trace_dsv4_and_validate_calibrate(capsys, tmp_path: Path) -> None:
     assert "Multi-Scale TorchTitan Calibration Profile" in txt_cal
     assert prof_path.exists()
 
+
+def test_cli_optimize_offload_single_and_matrix(capsys) -> None:
+    rc_single = main([
+        "optimize-offload",
+        "--model", "deepseek_v4_pro",
+        "--hw", "h200_pcie5_ddr5_6400",
+        "--framework", "megatron",
+        "--strategy", "ddr_offload_bf16",
+        "--no-keep-hbm",
+        "--show-curve",
+        "--show-layers",
+    ])
+    assert rc_single == 0
+    txt = capsys.readouterr().out
+    assert "Layer-Aware Bandwidth & Adaptive Offload/Recompute Report" in txt
+    assert "adaptive_optimal" in txt
+    assert "Offload-vs-Recompute Ratio Throughput Trade-Off Curve" in txt
+    assert "Per-Layer Profile & Adaptive Assignment" in txt
+
+    rc_mat = main([
+        "optimize-offload",
+        "--matrix",
+        "--models", "deepseek_v4_pro,deepseek_v4_flash",
+        "--hws", "h200_pcie5_ddr5_6400,gb200_nvl_c2c_lpddr5x",
+        "--frameworks", "fsdp,megatron",
+        "--strategy", "ddr_offload_fp8",
+        "--no-keep-hbm",
+    ])
+    assert rc_mat == 0
+    txt_mat = capsys.readouterr().out
+    assert "Cross-Chip x Cross-Parallelism Bandwidth & Adaptive Offload/Recompute Matrix" in txt_mat
+    assert "deepseek_v4_flash" in txt_mat
+    assert "GB200" in txt_mat
+
+
