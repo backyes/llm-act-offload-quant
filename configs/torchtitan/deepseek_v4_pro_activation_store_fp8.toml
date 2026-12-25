@@ -1,0 +1,31 @@
+# TorchTitan 2026 DeepSeek-V4 Pro configuration using `torch_remat` + `ActivationStore` + `Float8Blockwise128`
+[model]
+name = "DeepSeek-V4-Pro (1.6T/49B mHC-MoE)"
+flavor = "deepseek_v4_pro"
+
+[training]
+seq_len = 32768
+batch_size = 1
+
+[parallelism]
+data_parallel_shard_degree = -1
+data_parallel_replicate_degree = 1
+tensor_parallel_degree = 4
+pipeline_parallel_degree = 1
+context_parallel_degree = 1
+expert_parallel_degree = 32
+enable_sequence_parallel = true
+pipeline_parallel_schedule = "1F1B"
+
+[parallelism.storage_sharding]
+enable_cpu_offloading = false
+
+[activation_remat]
+policy = "default_w13_recomp"
+offload_block_input = true
+offload_regions = ["*"]
+quantization = "float8_blockwise_128"
+offload_min_bytes = 1048576
+keep_last_block_on_gpu = true
+quantize_block_input = false
+pinned_pool_pow2_rounding = true

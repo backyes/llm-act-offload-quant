@@ -68,7 +68,14 @@ def test_hf_nested_text_config_kimi_k3() -> None:
 def test_repo_hf_config_assets_load_cleanly(repo_root: Path) -> None:
     hf_dir = repo_root / "configs" / "huggingface"
     files = sorted(hf_dir.glob("*.json"))
-    assert len(files) == 6
+    assert len(files) == 7
     for f in files:
         m = model_config_from_hf_json(f)
         assert m.num_layers > 0 and m.hidden_size > 0
+        if "deepseek_v4_pro" in f.name:
+            assert m.o_lora_n_groups == 16
+            assert len(m.compress_ratios) == 61
+            assert m.n_hash_layers == 3
+        if "deepseek_v4_debug" in f.name:
+            assert m.num_layers == 4
+            assert m.compress_ratios == (0, 0, 4, 128)

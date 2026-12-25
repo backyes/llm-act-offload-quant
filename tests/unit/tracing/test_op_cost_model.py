@@ -44,3 +44,33 @@ def test_comm_cost_model_intra_vs_inter_node(h200_cluster: HardwareConfig) -> No
         group_size=32, tensor_shape=(16384, 7168), dtype_bytes=2, payload_bytes=2e8, algo_bytes=1.5e8,
     )
     assert model.estimate_comm_op_ms(c_inter) > model.estimate_comm_op_ms(c_intra) * 4.0
+
+
+def test_compute_roofline_precision_and_gemm_shape_utilization(h200_cluster: HardwareConfig) -> None:
+    from llm_act_offload_quant.tracing import gemm_shape_utilization
+
+    big_util = gemm_shape_utilization([(4096, 7168), (7168, 3072)])
+    small_util = gemm_shape_utilization([(16, 16, 256), (16, 256, 256)])
+    assert big_util > 0.94
+    assert small_util < 0.35
+
+    gemm_op = ComputeOpRecord(
+        op_id=10, layer_idx=0, phase="forward", op_name="aten.mm::wo_b", op_category="gemm",
+        input_shapes=[(16384, 16384), (16384, 7168)], output_shapes=[(16384, 7168)],
+        flops=2.0 * 16384 * 16384 * 7168, hbm_bytes=float((16384 * 16384 + 16384 * 7168 + 16384 * 7168) * 2),
+        compute_dtype="bf16",
+    )
+    bf16_ms, _ = RooflineOpCostModel(h200_cluster, compute_dtype="bf16").estimate_compute_op_ms(gemm_op)
+    fp8_ms, _ = RooflineOpCostModel(h200_cluster, compute_dtype="fp8").estimate_compute_op_ms(gemm_op)
+    assert gemm_op.roofline_regime == "compute_bound"
+    assert fp8_ms < bf16_ms * 0.65
+
+    fp32_op = ComputeOpRecord(
+        op_id=11, layer_idx=0, phase="forward", op_name="aten.mm::compressor_fp32", op_category="gemm",
+        input_shapes=[(8192, 7168), (7168, 1024)], output_shapes=[(8192, 1024)],
+        flops=2.0 * 8192 * 7168 * 1024, hbm_bytes=float((8192 * 7168 + 7168 * 1024 + 8192 * 1024) * 4),
+        compute_dtype="fp32",
+    )
+    fp32_ms, _ = RooflineOpCostModel(h200_cluster, compute_dtype="fp8").estimate_compute_op_ms(fp32_op)
+    # FP32 Compressor must NOT silently inherit FP8 Tensor Core speed!
+    assert fp32_ms > 0.5

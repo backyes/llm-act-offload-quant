@@ -2,6 +2,23 @@
 
 All notable changes to `llm-act-offload-quant` will be documented in this file.
 
+## [1.4.0] - 2026-12-25
+
+### Added & Aligned with `pytorch/torchtitan` (`deepseek_v4` Branch & `ActivationStore`)
+- **DeepSeek-V4 Model-Branch Exact Alignment (`flavors.py`, `attention.py`, `compressor.py`, `mhc.py`, `moe.py`, `sharding.py`)**:
+  - Aligned `deepseek_v4_pro` (61L: 31 HCA + 30 CSA, `1.573T / 49.8B`, `o_lora_n_groups=16`, `n_hash_layers=3`), `deepseek_v4_flash` (43L: 2 SWA + 21 CSA + 20 HCA, `284B / 13.7B`, `o_lora_n_groups=8`), and added `deepseek_v4_debug` (4L TorchTitan CI `debugmodel`).
+  - Added exact `compute_dsv4_sparse_attention_fwd_flops()` matching `DeepSeekV4Attention.Config.flops()`, grouped `wo_a`/`wo_b`, single-head shared KV, FP32 `Compressor` + `Indexer` + `SparseIndexerLoss` TP `all_reduce`, Hash-Routed MoE, and dense/sparse mesh borrowing `dp_shard * cp * tp == edp_shard * ep`.
+- **Dual Roofline Timing Engine (`tracing/comm_roofline.py` + `tracing/op_cost_model.py`)**:
+  - Precision-aware Compute Roofline (`BF16`/`FP8`/`FP4`/`FP32` fallback for Compressor & Sinkhorn) with Ridge Point $I^*$ and GEMM $(M,N,K)$ shape-dependent utilization decay (`gemm_shape_utilization`).
+  - Topology-aware $\alpha$-$\beta$ Communication Roofline (`CommRooflineModel`) classifying `latency_bound` vs `bw_bound` regimes with small-message bandwidth saturation ramp $S/(S + S_{1/2})$ and 2D hierarchical collectives (`intra_node`, `inter_node`, `hierarchical`).
+- **TorchTitan DeepSeek-V4 Driver & `ActivationStore` 3-Stream Simulator (`tracing/torchtitan_driver.py`, `torchtitan_runtime.py`, `stream_simulator.py`)**:
+  - Live single-machine `FakeProcessGroup` + `FakeTensorMode` driver targeting `torchtitan.models.deepseek_v4.build_model_config` (with `_c10d_functional.wait_tensor` async DAG capture, `nn.Parameter` filtering, `storage_id` dedup, PP `[T, hc_mult, D]` stage slicing, and skewed MoE router hook) + GraphTrainer `make_fx` FX graph parser (`SherlockNoMad/gt_deepseek_v4`) + zero-dependency symbolic DSV4 fallback.
+  - Exact `ActivationStore` & `Float8Blockwise128Quantizer` simulation (`1 MiB` threshold, `1.03125 B/elem` excluding `CHECKPOINT_INPUT`/FP32/int32, `default_w13_recomp`, last-block-on-GPU override, `_PinnedBufferPool` power-of-two rounding, PP bidirectional link contention, FSDP2 `CPUOffloadPolicy` serialization, and DAG-driven comm overlap).
+- **Trace Evaluation Bridge & Multi-Scale Validation/Calibration (`evaluation/trace_bridge.py`, `validation/`)**:
+  - Direct trace-to-DDR/TCO bridge (`trace_to_architecture_result`, `evaluate_trace_ddr_and_tco`).
+  - `validation/comparator.py` (Trace vs. Analytical MAE/MAPE scorecard) and `validation/calibrator.py` (multi-scale GPU count × seq_len × MoE skew `CalibrationProfile` fitter, reducing DeepSeek-V4 Pro MAPE from 33.2% to 7.3%).
+- **CLI & Configs**: New `trace-dsv4` and `validate` (`--calibrate`) subcommands, 2026 `[activation_remat]` TOML + Python recipe export (`configs/torchtitan/deepseek_v4_pro_activation_store_fp8.toml`), design doc `docs/architecture/04_torchtitan_dsv4_dynamic_roofline.md`, and 64 total tests.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added

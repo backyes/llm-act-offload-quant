@@ -15,6 +15,7 @@ from .schemas import (
     ModelConfig,
     OffloadGranularity,
     PPScheduleType,
+    RematPolicyType,
     StrategyComparisonReport,
     StrategyTCOResult,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "ModelConfig",
     "OffloadGranularity",
     "PPScheduleType",
+    "RematPolicyType",
     "StrategyComparisonReport",
     "StrategyTCOResult",
 ]

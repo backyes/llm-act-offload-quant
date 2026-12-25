@@ -42,3 +42,80 @@ def test_stream_simulator_overlap_vs_pcie_stall_and_chrome_export(
     track_names = {e["args"]["name"] for e in ct["traceEvents"] if e.get("ph") == "M"}
     assert "Compute Stream (GPU)" in track_names
     assert "DMA D2H Offload (HBM->DDR)" in track_names
+
+
+def test_activation_store_float8_blockwise128_dedup_and_pow2_pool(
+    deepseek_v4_pro: ModelConfig, h200_cluster: HardwareConfig
+) -> None:
+    from llm_act_offload_quant.tracing import (
+        ExecutionTrace,
+        LayerTrace,
+        SavedActivationRecord,
+        next_power_of_two,
+    )
+
+    assert next_power_of_two(3 * 1024 * 1024) == 4 * 1024 * 1024
+
+    # Construct a 2-layer trace with duplicate storage_id view, <1MiB tensor, CHECKPOINT_INPUT, and FP32 tensor
+    ly0 = LayerTrace(
+        layer_idx=0, physical_layer_idx=0, layer_type="csa_moe",
+        saved_activations=[
+            SavedActivationRecord(
+                1, 0, "block_in", "hc_attn_pre", (1, 1024, 4, 2048), "bf16", 2, 16 * 1024 * 1024,
+                offloadable=True, storage_id=101, remat_kind="CHECKPOINT_INPUT", quantizable=False,
+            ),
+            SavedActivationRecord(
+                2, 0, "q_view_1", "wq_b", (1, 1024, 4096), "bf16", 2, 8 * 1024 * 1024,
+                offloadable=True, storage_id=202, remat_kind="BACKWARD", quantizable=True,
+            ),
+            SavedActivationRecord(
+                3, 0, "q_view_2_dup", "wq_b", (1, 1024, 4096), "bf16", 2, 8 * 1024 * 1024,
+                offloadable=True, storage_id=202, remat_kind="BACKWARD", quantizable=True,
+            ),
+            SavedActivationRecord(
+                4, 0, "comp_fp32", "compressor", (1, 1024, 2048), "fp32", 4, 8 * 1024 * 1024,
+                offloadable=True, storage_id=303, remat_kind="SAVE_OUTPUT", quantizable=False,
+            ),
+            SavedActivationRecord(
+                5, 0, "tiny_meta", "router", (1024, 64), "fp32", 4, 256 * 1024,
+                offloadable=True, storage_id=404, remat_kind="BACKWARD", quantizable=False,
+            ),
+        ],
+    )
+    ly1 = copy.deepcopy(ly0)
+    ly1.layer_idx = 1
+    tr = ExecutionTrace(
+        model_name="SyntheticDSV4", framework="torchtitan", trace_backend="symbolic_dryrun",
+        world_size=h200_cluster.total_gpus, dp_shard=8, dp_replicate=1, tp_size=4, pp_size=1,
+        cp_size=1, ep_size=8, seq_len=1024, micro_batch_size=1, global_batch_size=32,
+        physical_layers_on_rank=2, effective_layers_on_rank=2, in_flight_microbatches_peak=1.0,
+        grad_accum_steps=1, param_bytes_on_rank=10**9, grad_bytes_on_rank=10**9, optimizer_bytes_on_rank=6 * 10**9,
+        layers=[ly0, ly1],
+    )
+    dist_tt = DistributedConfig(
+        framework="fsdp", tp_size=4, pp_size=1, cp_size=1, ep_size=8,
+        activation_strategy="ddr_offload_fp8",
+        remat_policy="none",
+        offload_min_bytes=1 << 20,
+        keep_last_block_on_gpu=True,
+        quantize_block_input=False,
+        fp8_blockwise_scale_overhead=True,
+        pinned_pool_pow2_rounding=True,
+        torchtitan_activation_store_mode=True,
+    )
+    sim = simulate_trace_offload(tr, h200_cluster, dist_tt)
+    # Layer 1 is last block -> kept on GPU (0 offload)
+    assert sim.layer_summaries[1].kept_on_gpu_override is True
+    assert sim.layer_summaries[1].offload_act_mb == 0.0
+    # Layer 0 offloads: 16 MiB (block_in BF16) + 8 MiB * (1.03125/2) (q_view deduped!) + 8 MiB (comp_fp32 unquantized)
+    # tiny_meta (256 KiB < 1 MiB) stays on GPU!
+    expected_bytes = (16 * 1024 * 1024) + round((4 * 1024 * 1024) * 1.03125) + (8 * 1024 * 1024)
+    assert abs(sim.layer_summaries[0].offload_act_mb - expected_bytes / 1e6) < 0.05
+    # Power-of-two pinned pool rounds 4.125 MiB up to 8 MiB -> overhead > 1.0
+    assert sim.pinned_pool_overhead_ratio > 1.05
+
+    # PP > 1 triggers duplex host-link contention (lower avail D2H/H2D than PP == 1)
+    tr_pp = copy.deepcopy(tr)
+    tr_pp.pp_size = 2
+    sim_pp = simulate_trace_offload(tr_pp, h200_cluster, dist_tt)
+    assert sim_pp.avail_d2h_bw_per_gpu_gb_s < sim.avail_d2h_bw_per_gpu_gb_s

@@ -40,6 +40,7 @@ OffloadGranularity = Literal[
 ]
 PPScheduleType = Literal["1f1b", "interleaved_1f1b", "gpipe", "zerobubble_h2"]
 FSDPShardingType = Literal["FULL_SHARD", "SHARD_GRAD_OP", "HYBRID_SHARD"]
+RematPolicyType = Literal["legacy", "default_w13_recomp", "full", "none"]
 
 
 @dataclass
@@ -47,7 +48,8 @@ class ModelConfig:
     """Large Language Model architecture and training batch parameters.
 
     Supports both classical dense/MoE Transformers and 2026 frontier architectures:
-      - DeepSeek-V4 / Pro / Flash: mHC (hc_mult=4), CSA/HCA shared-KV MQA, fine-grained MoE.
+      - DeepSeek-V4 / Pro / Flash / Debug: mHC (hc_mult=4), heterogeneous SWA/CSA/HCA shared-KV MQA,
+        grouped wo_a/wo_b LoRA, FP32 Compressor/Indexer, Hash-Routed MoE, and optional MTP.
       - Kimi-K3: Hybrid KDA + Gated MLA, LatentMoE (routed_expert_hidden_size), AttnRes.
       - GLM-5.3 / GLM-5.4: MLA + DSA + IndexShare, Loop Transformer (loop_layers x loop_iterations).
     """
@@ -71,9 +73,16 @@ class ModelConfig:
     head_dim_override: Optional[int] = None   # Explicit head dim when != hidden_size / num_heads
     q_lora_rank: int = 0                      # Low-rank Q projection dim (MLA / DeepSeek-V4)
     kv_lora_rank: int = 0                     # Low-rank KV latent dim (MLA / Kimi-K3)
-    o_lora_rank: int = 0                      # Grouped output low-rank dim (DeepSeek-V4)
+    o_lora_rank: int = 0                      # Grouped output low-rank dim per group (DeepSeek-V4)
+    o_lora_n_groups: int = 1                  # Number of wo_a output groups (Pro=16, Flash=8, Debug=2)
     linear_attn_ratio: float = 0.0            # Fraction of layers using linear attention (e.g. 69/93 KDA)
-    sparse_attn_window_tokens: int = 2048     # Effective sparse attended tokens per query (CSA/HCA/DSA)
+    sparse_attn_window_tokens: int = 2048     # Effective sparse attended tokens per query (DSA / fallback)
+    # DeepSeek-V4 TorchTitan heterogeneous sparse-attention & indexer fields
+    compress_ratios: tuple[int, ...] = ()     # Per-layer KV compress ratio (<=1 SWA, 4 CSA, 128 HCA)
+    window_size: int = 128                    # Causal sliding window size (DeepSeek-V4 = 128)
+    index_n_heads: int = 0                    # CSA lightning indexer heads (Pro/Flash = 64, Debug = 8)
+    index_head_dim: int = 0                   # CSA lightning indexer head dim (Pro/Flash = 128, Debug = 64)
+    index_topk: int = 0                       # CSA top-k compressed slots (Pro = 1024, Flash = 512)
     # MoE parameters
     is_moe: bool = False
     num_experts: int = 1
@@ -83,11 +92,14 @@ class ModelConfig:
     moe_shared_experts: int = 0
     moe_capacity_factor: float = 1.0
     routed_expert_hidden_size: Optional[int] = None  # LatentMoE routed input dim (Kimi-K3 = 3584)
+    n_hash_layers: int = 0                    # First-k MoE layers using tid2eid hash routing (DS-V4 = 3)
     # 2026 Frontier residual & depth innovations
     hc_mult: int = 1                          # Hyper-Connections residual stream count (DeepSeek-V4 mHC = 4)
+    sinkhorn_iters: int = 20                  # FP32 Sinkhorn iterations in HcPre (DeepSeek-V4 = 20)
     attn_res_block_size: int = 0              # Cross-depth Attention Residuals block size (Kimi-K3 = 12)
     loop_layers: int = 0                      # Number of weight-shared looped layers (GLM-5.4 = 28)
     loop_iterations: int = 1                  # Loop execution count for looped block (GLM-5.4 = 2)
+    n_mtp_layers: int = 0                     # Multi-Token Prediction auxiliary layers (DeepSeek-V4)
     # Reference published counts (optional annotation for validation/reporting)
     notes: str = ""
 
@@ -102,6 +114,10 @@ class ModelConfig:
             raise ValueError("seq_len, micro_batch_size, and global_batch_size must be > 0")
         if self.hc_mult < 1:
             raise ValueError(f"hc_mult must be >= 1, got {self.hc_mult}")
+        if self.o_lora_n_groups < 1:
+            raise ValueError(f"o_lora_n_groups must be >= 1, got {self.o_lora_n_groups}")
+        if self.n_hash_layers < 0 or self.n_mtp_layers < 0:
+            raise ValueError("n_hash_layers and n_mtp_layers must be >= 0")
         if self.loop_layers < 0 or self.loop_layers > self.num_layers:
             raise ValueError(f"loop_layers must be in [0, num_layers], got {self.loop_layers}")
         if self.loop_iterations < 1:
@@ -110,6 +126,8 @@ class ModelConfig:
             raise ValueError(f"moe_layer_freq must be in [0, 1], got {self.moe_layer_freq}")
         if not (0.0 <= self.linear_attn_ratio <= 1.0):
             raise ValueError(f"linear_attn_ratio must be in [0, 1], got {self.linear_attn_ratio}")
+        if isinstance(self.compress_ratios, list):
+            self.compress_ratios = tuple(int(r) for r in self.compress_ratios)
 
     @property
     def head_dim(self) -> int:
@@ -120,6 +138,43 @@ class ModelConfig:
     @property
     def kv_hidden_size(self) -> int:
         return self.num_kv_heads * self.head_dim
+
+    @property
+    def resolved_o_lora_out_dim(self) -> int:
+        """Total grouped output LoRA dimension feeding `wo_b` (`n_groups * o_lora_rank`)."""
+        if self.o_lora_rank <= 0:
+            return self.hidden_size
+        return self.o_lora_rank * max(1, self.o_lora_n_groups)
+
+    def layer_compress_ratio(self, layer_idx: int) -> int:
+        """Return the KV compression ratio for physical layer `layer_idx`."""
+        if not self.compress_ratios:
+            return 4 if self.attention_type == "csa_hca_mqa" else 1
+        return self.compress_ratios[layer_idx % len(self.compress_ratios)]
+
+    @property
+    def csa_layer_fraction(self) -> float:
+        """Fraction of physical layers using CSA (`compress_ratio == 4`)."""
+        if not self.compress_ratios:
+            return 0.5 if self.attention_type == "csa_hca_mqa" else 0.0
+        n = min(self.num_layers, len(self.compress_ratios))
+        return sum(1 for r in self.compress_ratios[:n] if r == 4) / float(max(1, n))
+
+    @property
+    def hca_layer_fraction(self) -> float:
+        """Fraction of physical layers using HCA (`compress_ratio > 4`, e.g. 128)."""
+        if not self.compress_ratios:
+            return 0.5 if self.attention_type == "csa_hca_mqa" else 0.0
+        n = min(self.num_layers, len(self.compress_ratios))
+        return sum(1 for r in self.compress_ratios[:n] if r > 4) / float(max(1, n))
+
+    @property
+    def swa_layer_fraction(self) -> float:
+        """Fraction of physical layers using SWA (`compress_ratio <= 1`)."""
+        if not self.compress_ratios:
+            return 0.0 if self.attention_type == "csa_hca_mqa" else 1.0
+        n = min(self.num_layers, len(self.compress_ratios))
+        return sum(1 for r in self.compress_ratios[:n] if r <= 1) / float(max(1, n))
 
     @property
     def effective_num_layers(self) -> int:
@@ -261,11 +316,18 @@ class DistributedConfig:
     overlap_efficiency: float = 0.85        # Effective compute window usable for async DMA overlap
     pinned_frag_factor: float = 1.25        # Slab fragmentation + pinned ring-buffer + NUMA alignment
     host_os_reserve_gb: float = 64.0        # Host OS / PyTorch / NCCL / dataloader RAM per node
-    # FSDP-specific
+    # FSDP / TorchTitan 2026 ActivationStore & torch_remat controls
     fsdp_sharding_strategy: FSDPShardingType = "FULL_SHARD"
     fsdp_hybrid_group_size: int = 8
     fsdp_cpu_offload: bool = False
     fsdp_prefetch_units: int = 2
+    remat_policy: RematPolicyType = "legacy"  # "default_w13_recomp" mirrors DefaultActivationRematConfig
+    offload_min_bytes: int = 1 << 20          # 1 MiB threshold (torchtitan/distributed/activation_store.py)
+    keep_last_block_on_gpu: bool = False      # BlockRematOverride keeping stage's last block resident in HBM
+    quantize_block_input: bool = True         # False under Float8Blockwise128Quantizer (block input stays BF16)
+    fp8_blockwise_scale_overhead: bool = False  # True -> 1.03125 B/elem (e4m3fn + fp32 scale / 128)
+    pinned_pool_pow2_rounding: bool = False   # True -> _PinnedBufferPool next-power-of-two host rounding
+    torchtitan_activation_store_mode: bool = False  # Enable exact TorchTitan ActivationStore + Float8 rules
     # Megatron-specific
     pp_schedule: PPScheduleType = "1f1b"
     virtual_pipeline_stages: int = 1
@@ -288,6 +350,8 @@ class DistributedConfig:
             raise ValueError(f"overlap_efficiency must be in (0, 1], got {self.overlap_efficiency}")
         if self.zero_stage not in (1, 2, 3):
             raise ValueError(f"zero_stage must be 1, 2, or 3, got {self.zero_stage}")
+        if self.offload_min_bytes < 0:
+            raise ValueError(f"offload_min_bytes must be >= 0, got {self.offload_min_bytes}")
 
     @property
     def effective_cp_size(self) -> int:
@@ -366,6 +430,29 @@ class DistributedConfig:
                 f"pp({self.pp_size}) * cp({self.effective_cp_size}) = {denom}"
             )
         return total_gpus // denom
+
+    def resolve_edp_shard(self, total_gpus: int) -> int:
+        """Resolve TorchTitan sparse expert-data-parallel shard degree.
+
+        Enforces `torchtitan/config/parallelism.py:162`:
+            dp_shard * cp * tp == edp_shard * ep
+        where EP borrows ranks from the dense `(dp_shard, cp, tp)` region.
+        """
+        dp = self.resolve_dp(total_gpus)
+        dp_shard = (
+            min(dp, max(1, self.fsdp_hybrid_group_size))
+            if self.fsdp_sharding_strategy == "HYBRID_SHARD"
+            else dp
+        )
+        dense_region = dp_shard * self.effective_cp_size * self.tp_size
+        if self.ep_size <= 1:
+            return dense_region
+        if dense_region % self.ep_size != 0:
+            raise ValueError(
+                f"TorchTitan mesh constraint violated: dp_shard({dp_shard}) * cp({self.effective_cp_size}) * "
+                f"tp({self.tp_size}) = {dense_region} must be divisible by ep({self.ep_size})"
+            )
+        return dense_region // self.ep_size
 
 
 @dataclass

@@ -67,6 +67,9 @@ def model_config_from_hf_dict(
     attn_type, linear_ratio = _infer_attention_type(text_cfg)
     model_name = name or str(cfg.get("_name_or_path") or text_cfg.get("model_type") or "hf_model")
 
+    compress_ratios_raw = text_cfg.get("compress_ratios") or ()
+    compress_ratios = tuple(int(r) for r in compress_ratios_raw)
+
     return ModelConfig(
         name=model_name,
         num_layers=num_layers,
@@ -85,17 +88,25 @@ def model_config_from_hf_dict(
         q_lora_rank=int(text_cfg.get("q_lora_rank") or 0),
         kv_lora_rank=int(text_cfg.get("kv_lora_rank") or 0),
         o_lora_rank=int(text_cfg.get("o_lora_rank") or 0),
+        o_lora_n_groups=int(text_cfg.get("o_lora_n_groups") or text_cfg.get("n_groups") or 1),
         linear_attn_ratio=linear_ratio,
+        compress_ratios=compress_ratios,
+        window_size=int(text_cfg.get("window_size") or 128),
+        index_n_heads=int(text_cfg.get("index_n_heads") or 0),
+        index_head_dim=int(text_cfg.get("index_head_dim") or 0),
+        index_topk=int(text_cfg.get("index_topk") or 0),
         is_moe=is_moe,
         num_experts=num_experts,
         moe_top_k=top_k,
         moe_layer_freq=moe_layer_freq,
         moe_shared_experts=shared_experts,
         routed_expert_hidden_size=text_cfg.get("routed_expert_hidden_size"),
+        n_hash_layers=int(text_cfg.get("n_hash_layers") or 0),
         hc_mult=int(text_cfg.get("hc_mult", 1)),
         attn_res_block_size=int(text_cfg.get("attn_res_block_size", 0)),
         loop_layers=int(text_cfg.get("loop_layers", 0)),
         loop_iterations=int(text_cfg.get("loop_iterations", 1)),
+        n_mtp_layers=int(text_cfg.get("n_mtp_layers") or 0),
     )
 
 
@@ -150,6 +161,18 @@ def model_config_to_hf_dict(model: ModelConfig) -> dict[str, Any]:
         cfg["kv_lora_rank"] = model.kv_lora_rank
     if model.o_lora_rank:
         cfg["o_lora_rank"] = model.o_lora_rank
+        cfg["o_lora_n_groups"] = model.o_lora_n_groups
+    if model.compress_ratios:
+        cfg["compress_ratios"] = list(model.compress_ratios)
+        cfg["window_size"] = model.window_size
+    if model.index_n_heads:
+        cfg["index_n_heads"] = model.index_n_heads
+        cfg["index_head_dim"] = model.index_head_dim
+        cfg["index_topk"] = model.index_topk
+    if model.n_hash_layers:
+        cfg["n_hash_layers"] = model.n_hash_layers
+    if model.n_mtp_layers:
+        cfg["n_mtp_layers"] = model.n_mtp_layers
     if model.attn_res_block_size:
         cfg["attn_res_block_size"] = model.attn_res_block_size
     if model.linear_attn_ratio > 0:

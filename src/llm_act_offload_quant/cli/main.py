@@ -9,7 +9,11 @@ import json
 import sys
 from typing import Any
 
-from ..adapters import distributed_config_from_torchtitan_toml, model_config_from_hf_json
+from ..adapters import (
+    distributed_config_from_torchtitan_toml,
+    distributed_config_to_torchtitan_python_recipe,
+    model_config_from_hf_json,
+)
 from ..catalog import (
     build_recommended_distributed_config,
     clone_preset_hw,
@@ -23,10 +27,20 @@ from ..evaluation import (
     compare_recomp_vs_offload,
     evaluate_ddr_requirements,
     evaluate_media_matrix,
+    evaluate_trace_ddr_and_tco,
     export_panorama_json,
     generate_panorama_dataset,
 )
-from ..tracing import simulate_trace_offload, trace_symbolic_dryrun
+from ..tracing import (
+    resolve_dsv4_flavor_and_preset,
+    run_torchtitan_dsv4_trace,
+    simulate_trace_offload,
+    trace_symbolic_dryrun,
+)
+from ..validation import (
+    calibrate_across_scales_and_workloads,
+    compare_trace_vs_analytical,
+)
 from .formatting import format_ddr_report, format_strategy_comparison, format_table
 
 
@@ -173,6 +187,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_pan.add_argument("--num-nodes", type=int, default=32)
     p_pan.add_argument("--tokens-t", type=float, default=15.0)
     p_pan.add_argument("--output-json", default=None, help="Write panoramic JSON dataset to file")
+
+    p_dsv4 = sub.add_parser(
+        "trace-dsv4",
+        help="Run TorchTitan DeepSeek-V4 branch trace (FakePG+Meta or symbolic) + Dual Roofline + ActivationStore",
+    )
+    p_dsv4.add_argument(
+        "--flavor",
+        default="deepseek_v4_pro",
+        choices=["deepseek_v4_pro", "deepseek_v4_flash", "deepseek_v4_debug", "debugmodel"],
+    )
+    p_dsv4.add_argument("--hw", default="h200_pcie5_ddr5_6400", choices=list(get_hardware_presets()))
+    p_dsv4.add_argument("--num-nodes", type=int, default=32)
+    p_dsv4.add_argument("--compute-dtype", default="bf16", choices=["bf16", "fp8", "fp4"])
+    p_dsv4.add_argument("--act-dtype", default=None, choices=["bf16", "fp8", "fp4"])
+    p_dsv4.add_argument(
+        "--strategy",
+        default="ddr_offload_fp8",
+        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "ddr_offload_fp4", "hybrid_sac_offload"],
+    )
+    p_dsv4.add_argument("--remat-policy", default="default_w13_recomp", choices=["legacy", "default_w13_recomp", "full", "none"])
+    p_dsv4.add_argument("--seq-len", type=int, default=None)
+    p_dsv4.add_argument("--mbs", type=int, default=None)
+    p_dsv4.add_argument("--gbs", type=int, default=None)
+    p_dsv4.add_argument("--tp", type=int, default=None)
+    p_dsv4.add_argument("--pp", type=int, default=None)
+    p_dsv4.add_argument("--cp", type=int, default=None)
+    p_dsv4.add_argument("--ep", type=int, default=None)
+    p_dsv4.add_argument("--skew-factor", type=float, default=1.0, help="MoE routing load-skew factor (>=1.0)")
+    p_dsv4.add_argument("--backend", default="auto", choices=["auto", "live", "symbolic"])
+    p_dsv4.add_argument("--torchtitan-store", action="store_true", default=True, help="Apply exact TorchTitan ActivationStore rules")
+    p_dsv4.add_argument("--evaluate-tco", action="store_true", help="Feed traced metrics directly into 7-dim DDR & TCO evaluator")
+    p_dsv4.add_argument("--tokens-t", type=float, default=15.0)
+    p_dsv4.add_argument("--export-trace-ir", default=None)
+    p_dsv4.add_argument("--export-chrome-trace", default=None)
+    p_dsv4.add_argument("--export-python-recipe", default=None, help="Export 2026 TorchTitan Python recipe snippet")
+    p_dsv4.add_argument("--json", action="store_true")
+
+    p_val = sub.add_parser(
+        "validate",
+        help="Validate Dual-Roofline dynamic trace vs. analytical analyzer & fit multi-scale CalibrationProfile",
+    )
+    add_common(p_val)
+    p_val.add_argument(
+        "--strategy",
+        default="ddr_offload_fp8",
+        choices=["no_opt", "full_ac", "selective_ac", "ddr_offload_bf16", "ddr_offload_fp8", "ddr_offload_fp4", "hybrid_sac_offload"],
+    )
+    p_val.add_argument("--calibrate", action="store_true", help="Run multi-scale x multi-workload calibration sweep")
+    p_val.add_argument("--node-counts", default="1,8,32", help="Comma-separated node counts for calibration sweep")
+    p_val.add_argument("--seq-lens", default="4096,32768", help="Comma-separated seq lengths for calibration sweep")
+    p_val.add_argument("--skew-factors", default="1.0,1.25", help="Comma-separated MoE skew factors for calibration sweep")
+    p_val.add_argument("--export-profile", default=None, help="Write fitted CalibrationProfile JSON to file")
 
     return parser
 
@@ -412,6 +478,162 @@ def main(argv: list[str] | None = None) -> int:
                 training_tokens_t=args.tokens_t,
             )
             print(json.dumps(data, indent=2))
+        return 0
+
+    if args.command == "trace-dsv4":
+        from pathlib import Path
+
+        tt_flavor, model = resolve_dsv4_flavor_and_preset(args.flavor)
+        if args.seq_len is not None:
+            model.seq_len = args.seq_len
+        if args.mbs is not None:
+            model.micro_batch_size = args.mbs
+        if args.gbs is not None:
+            model.global_batch_size = args.gbs
+        hw = clone_preset_hw(args.hw, num_nodes=args.num_nodes)
+        preset_key = "deepseek_v4_debug" if tt_flavor == "debugmodel" else tt_flavor
+        dist = build_recommended_distributed_config(preset_key, "fsdp", hw.total_gpus)
+        dist.cp_size = 1
+        if args.tp is not None:
+            dist.tp_size = args.tp
+        if args.pp is not None:
+            dist.pp_size = args.pp
+        if args.cp is not None:
+            dist.cp_size = args.cp
+        if args.ep is not None:
+            dist.ep_size = args.ep
+        dist.compute_dtype = args.compute_dtype
+        if args.act_dtype is not None:
+            dist.activation_dtype = args.act_dtype
+        dist.activation_strategy = args.strategy
+        dist.remat_policy = args.remat_policy
+        if args.torchtitan_store:
+            dist.torchtitan_activation_store_mode = True
+            dist.keep_last_block_on_gpu = True
+            dist.quantize_block_input = False
+            dist.fp8_blockwise_scale_overhead = dist.resolved_activation_dtype_name == "fp8"
+            dist.pinned_pool_pow2_rounding = True
+
+        trace, diagnostics = run_torchtitan_dsv4_trace(
+            model,
+            hw,
+            dist,
+            skew_factor=args.skew_factor,
+            backend=args.backend,
+            calibrate_timing=True,
+        )
+        cost = get_default_cost_config(args.hw)
+        cost.training_tokens_t = args.tokens_t
+        sim, ddr_rep, tco_res = evaluate_trace_ddr_and_tco(trace, model, hw, dist, cost)
+
+        if args.export_trace_ir:
+            trace.save_json(args.export_trace_ir)
+        if args.export_chrome_trace:
+            sim.export_chrome_trace(args.export_chrome_trace)
+        if args.export_python_recipe:
+            Path(args.export_python_recipe).write_text(
+                distributed_config_to_torchtitan_python_recipe(dist, model, flavor=tt_flavor),
+                encoding="utf-8",
+            )
+
+        if args.json:
+            payload = {
+                "flavor": tt_flavor,
+                "diagnostics": diagnostics,
+                "trace_sim": {k: v for k, v in dataclasses.asdict(sim).items() if k != "events"},
+            }
+            if args.evaluate_tco:
+                payload["ddr_report"] = dataclasses.asdict(ddr_rep)
+                payload["tco_result"] = {
+                    "feasible": tco_res.feasible,
+                    "mfu_pct": tco_res.mfu_pct,
+                    "tokens_per_sec": tco_res.tokens_per_sec,
+                    "total_training_tco_usd": tco_res.total_training_tco_usd,
+                    "stall_hidden_cost_usd": tco_res.stall_hidden_cost_usd,
+                    "total_incremental_offload_cost_usd": tco_res.total_incremental_offload_cost_usd,
+                }
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        print(
+            f"=== TorchTitan DeepSeek-V4 Trace ({tt_flavor} | {sim.trace_backend} | "
+            f"{dist.compute_dtype.upper()} / {dist.activation_strategy} / remat={dist.remat_policy}) ==="
+        )
+        print(
+            f"World: {sim.world_size} GPUs | Mesh: DP_shard={trace.dp_shard}, EDP_shard={trace.edp_shard}, "
+            f"TP={trace.tp_size}, PP={trace.pp_size}, CP={trace.cp_size}, EP={trace.ep_size}"
+        )
+        print(
+            f"Dual Roofline: {sim.compute_bound_ops_pct:.1f}% compute-bound ops | "
+            f"{sim.comm_latency_bound_ops_pct:.1f}% latency-bound comms | "
+            f"DAG comm overlap={'ON' if sim.dag_driven_comm_overlap else 'OFF'} | "
+            f"PinnedPool pow2 overhead={sim.pinned_pool_overhead_ratio:.2f}x"
+        )
+        print(
+            f"HBM Peak: {sim.hbm_peak_no_offload_gb:.1f} GB -> {sim.hbm_peak_with_offload_gb:.1f} GB "
+            f"| Node DDR Req: {sim.req_ddr_cap_per_node_gb:.0f} GB -> {sim.recommended_node_ddr_gb} GB"
+        )
+        print(
+            f"Offload BW (Avg/Peak D2H | Avg/Peak H2D): "
+            f"{sim.avg_d2h_bw_per_gpu_gb_s:.1f}/{sim.peak_d2h_bw_per_gpu_gb_s:.1f} GB/s | "
+            f"{sim.avg_h2d_bw_per_gpu_gb_s:.1f}/{sim.peak_h2d_bw_per_gpu_gb_s:.1f} GB/s "
+            f"(Avail D2H/H2D: {sim.avail_d2h_bw_per_gpu_gb_s:.1f}/{sim.avail_h2d_bw_per_gpu_gb_s:.1f} GB/s)"
+        )
+        print(
+            f"3-Stream Timeline: Compute={sim.total_compute_ms:.1f}ms | ExposedComm={sim.total_exposed_comm_ms:.1f}ms | "
+            f"Stall={sim.total_exposed_dma_stall_ms:.2f}ms | Overlap={sim.overlap_ratio_pct:.1f}% | "
+            f"Slowdown=+{sim.slowdown_pct:.2f}%"
+        )
+        if args.evaluate_tco:
+            print(
+                f"Trace-Bridged TCO ({cost.training_tokens_t}T tok): MFU={tco_res.mfu_pct:.2f}% | "
+                f"TCO=${tco_res.total_training_tco_usd / 1e6:.2f}M | "
+                f"OffloadIncCost=${tco_res.total_incremental_offload_cost_usd / 1e6:.3f}M | "
+                f"StallCost=${tco_res.stall_hidden_cost_usd / 1e6:.3f}M | Bottleneck={ddr_rep.primary_bottleneck}"
+            )
+        return 0
+
+    if args.command == "validate":
+        model, hw, dist, _ = _resolve_model_hw_dist(args)
+        if args.calibrate:
+            node_counts = [int(x.strip()) for x in args.node_counts.split(",") if x.strip()]
+            seq_lens = [int(x.strip()) for x in args.seq_lens.split(",") if x.strip()]
+            skew_factors = [float(x.strip()) for x in args.skew_factors.split(",") if x.strip()]
+            profile = calibrate_across_scales_and_workloads(
+                model,
+                hw,
+                node_counts=node_counts,
+                seq_lens=seq_lens,
+                skew_factors=skew_factors,
+                compute_dtypes=(dist.compute_dtype,),
+                activation_strategy=dist.activation_strategy,
+            )
+            if args.export_profile:
+                profile.save_json(args.export_profile)
+            if args.json:
+                print(json.dumps(profile.to_dict(), indent=2))
+            else:
+                print(f"=== Multi-Scale TorchTitan Calibration Profile: {profile.model_name} ({profile.num_samples} samples) ===")
+                print(
+                    f"Scales Fitted -> compute_time={profile.compute_time_scale:.3f}x | "
+                    f"comm_exposure={profile.comm_exposure_scale:.3f}x | "
+                    f"act_bytes={profile.activation_bytes_scale:.3f}x | "
+                    f"d2h_bw={profile.d2h_bandwidth_scale:.3f}x | "
+                    f"pinned_ddr={profile.pinned_ddr_scale:.3f}x"
+                )
+                print(
+                    f"MAPE: pre-calibration={profile.pre_calibration_mape_pct:.2f}% -> "
+                    f"post-calibration={profile.post_calibration_mape_pct:.2f}%"
+                )
+            return 0
+
+        rep = compare_trace_vs_analytical(model, hw, dist)
+        if args.json:
+            payload = dataclasses.asdict(rep)
+            payload.pop("trace_sim", None)
+            print(json.dumps(payload, indent=2))
+        else:
+            print(rep.format_markdown())
         return 0
 
     return 1

@@ -1,14 +1,15 @@
 """Unified Execution Trace Intermediate Representation (IR).
 
-Shared by BOTH:
-  1. Real single-machine PyTorch/TorchTitan FakePG + Meta/FakeTensorMode runtime tracer
-  2. Zero-dependency single-machine symbolic TorchTitan/HF dry-run tracer
+Shared by ALL three tracing backends:
+  1. Real single-machine PyTorch/TorchTitan FakePG + FakeTensorMode eager runtime tracer
+  2. Real TorchTitan GraphTrainer (`make_fx` joint fwd+bwd graph + `ao::offload` FX pass) parser
+  3. Zero-dependency single-machine symbolic TorchTitan DeepSeek-V4 / HF dry-run tracer
 
 Captures exact distributed metadata per layer:
-  - Tensor shapes, dtypes, and DTensor placements
-  - Compute stream operators (FLOPs, HBM read/write bytes, op duration)
-  - Communication stream collectives (collective primitive, mesh dim, message bytes, duration)
-  - Autograd saved activation tensors (exact tensors packed for backward -> offloaded to DDR)
+  - Tensor shapes, dtypes, and SPMD/DTensor placements
+  - Compute stream operators (FLOPs, HBM read/write bytes, dtype, arithmetic intensity, roofline regime)
+  - Communication stream collectives (launch/wait async DAG IDs, mesh dim, topology, alpha-beta roofline)
+  - Autograd / `torch_remat` saved activation tensors (storage_id dedup, remat_kind, region, lifetime)
 """
 
 from __future__ import annotations
@@ -58,14 +59,19 @@ class ComputeOpRecord:
     op_id: int
     layer_idx: int
     phase: PhaseType
-    op_name: str                       # e.g., "aten.mm::qkv_proj", "flash_attn_fwd", "grouped_gemm::moe_up"
+    op_name: str                       # e.g., "aten.mm::wq_b", "gather_attn::csa", "grouped_mm::w13"
     op_category: str                   # "gemm" | "attention" | "norm" | "elementwise" | "moe_route"
     input_shapes: list[tuple[int, ...]]
     output_shapes: list[tuple[int, ...]]
     flops: float
-    hbm_bytes: float                   # Total HBM read + write bytes for roofline model
-    duration_ms: float = 0.0           # Populated by OpCostModel (Roofline or CUDA-Event calibrated)
+    hbm_bytes: float                   # Total HBM read + write bytes for compute roofline
+    duration_ms: float = 0.0           # Populated by RooflineOpCostModel or CUDA-Event calibration
     timing_source: str = "uncalibrated"
+    compute_dtype: str = "bf16"        # "bf16" | "fp8" | "fp4" | "fp32"
+    arithmetic_intensity: float = 0.0  # FLOPs / HBM_Bytes
+    roofline_regime: str = "unclassified"  # "compute_bound" | "memory_bound"
+    shape_util_factor: float = 1.0     # GEMM (M, N, K) tile-saturation utilization factor
+    remat_region: str = ""             # torch_remat region FQN (e.g. "feed_forward.routed_experts.w13.grouped_mm")
 
 
 @dataclass
@@ -76,31 +82,43 @@ class CommOpRecord:
     layer_idx: int
     phase: PhaseType
     primitive: CommPrimitive
-    mesh_dim: str                      # "dp_shard" | "tp" | "cp" | "ep" | "pp"
+    mesh_dim: str                      # "dp_shard" | "edp_shard" | "tp" | "cp" | "ep" | "pp"
     group_size: int
     tensor_shape: tuple[int, ...]
     dtype_bytes: int
     payload_bytes: float               # Local tensor bytes before collective scaling
     algo_bytes: float                  # Effective wire bytes per rank
     overlappable: bool = True          # Whether this collective can overlap with compute stream
-    overlap_fraction: float = 0.70     # Max fraction hideable behind concurrent compute
-    duration_ms: float = 0.0           # Populated by OpCostModel
+    overlap_fraction: float = 0.70     # Fallback overlap fraction when launch/wait DAG IDs are absent
+    duration_ms: float = 0.0           # Populated by CommRooflineModel
+    launch_op_id: int = 0              # Compute op_id immediately preceding async collective launch
+    wait_op_id: int = 0                # Compute op_id where `_c10d_functional.wait_tensor` blocks
+    mesh_topology: str = "auto"        # "intra_node" | "inter_node" | "hierarchical"
+    roofline_regime: str = "unclassified"  # "latency_bound" | "bw_bound"
+    effective_bw_gb_s: float = 0.0     # Achieved roofline BW after small-msg saturation ramp
+    alpha_ms: float = 0.0              # Collective launch/sync latency component (ms)
 
 
 @dataclass
 class SavedActivationRecord:
-    """Exact tensor saved by Autograd (`saved_tensors_hooks`) during forward for backward."""
+    """Exact tensor saved by Autograd / `torch_remat` during forward for backward."""
 
     act_id: int
     layer_idx: int
-    tensor_name: str                   # e.g., "pre_attn_norm_in", "qkv_q", "swiglu_gate_out"
+    tensor_name: str                   # e.g., "block_input_hc", "q_proj_out", "compressor_kv_fp32"
     producer_op: str
     shape: tuple[int, ...]
     dtype: str
     dtype_bytes: int
     nbytes: int
-    offloadable: bool = True           # False for tiny scalar/RNG metadata kept in HBM
-    recomputable_in_selective_ac: bool = False  # True for attention/elementwise ops recomputed in SAC
+    offloadable: bool = True           # False for tiny (<1 MiB) scalar/RNG/LSE metadata kept in HBM
+    recomputable_in_selective_ac: bool = False  # True for ops recomputed in Selective AC / w13 remat
+    storage_id: int = 0                # Underlying untyped_storage pointer/key for view deduplication
+    remat_kind: str = "BACKWARD"       # "CHECKPOINT_INPUT" | "SAVE_OUTPUT" | "BACKWARD"
+    remat_region: str = ""             # torch_remat save-region name (e.g. "attention.wo_a.linear")
+    pack_op_id: int = 0                # Forward compute op_id where tensor is packed
+    unpack_op_id: int = 0              # Backward compute op_id where tensor is unpacked
+    quantizable: bool = True           # False for CHECKPOINT_INPUT, fp32, int32/int64 (Float8Blockwise128)
 
 
 @dataclass
@@ -109,20 +127,45 @@ class LayerTrace:
 
     layer_idx: int
     physical_layer_idx: int            # Differs from layer_idx for Loop Transformer (GLM-5.4)
-    layer_type: str                    # "dense" | "moe" | "kda_moe" | "mla_moe"
+    layer_type: str                    # "dense" | "moe" | "kda_moe" | "swa_moe" | "csa_moe" | "hca_moe"
     forward_ops: list[ComputeOpRecord] = field(default_factory=list)
     backward_ops: list[ComputeOpRecord] = field(default_factory=list)
     forward_comms: list[CommOpRecord] = field(default_factory=list)
     backward_comms: list[CommOpRecord] = field(default_factory=list)
     saved_activations: list[SavedActivationRecord] = field(default_factory=list)
+    compress_ratio: int = 1            # DeepSeek-V4 layer KV compression ratio (<=1 SWA, 4 CSA, 128 HCA)
+    is_hash_routed: bool = False       # True for DeepSeek-V4 hash-routed MoE layers (0..n_hash_layers-1)
 
     @property
     def total_saved_activation_bytes(self) -> int:
         return sum(a.nbytes for a in self.saved_activations)
 
     @property
+    def unique_saved_activation_bytes(self) -> int:
+        """Total saved activation bytes after deduplicating shared `storage_id` tensor views."""
+        seen: set[int] = set()
+        total = 0
+        for a in self.saved_activations:
+            if a.storage_id != 0:
+                if a.storage_id in seen:
+                    continue
+                seen.add(a.storage_id)
+            total += a.nbytes
+        return total
+
+    @property
     def offloadable_activation_bytes(self) -> int:
-        return sum(a.nbytes for a in self.saved_activations if a.offloadable)
+        seen: set[int] = set()
+        total = 0
+        for a in self.saved_activations:
+            if not a.offloadable:
+                continue
+            if a.storage_id != 0:
+                if a.storage_id in seen:
+                    continue
+                seen.add(a.storage_id)
+            total += a.nbytes
+        return total
 
     @property
     def forward_compute_ms(self) -> float:
@@ -147,7 +190,7 @@ class ExecutionTrace:
 
     model_name: str
     framework: str                     # "torchtitan" | "fsdp" | "megatron" | "deepspeed"
-    trace_backend: str                 # "torchtitan_fakepg_meta" | "symbolic_dryrun"
+    trace_backend: str                 # "torchtitan_fakepg_meta" | "torchtitan_fx_graph" | "symbolic_dryrun"
     world_size: int
     dp_shard: int
     dp_replicate: int
@@ -167,6 +210,8 @@ class ExecutionTrace:
     optimizer_bytes_on_rank: int
     layers: list[LayerTrace] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    edp_shard: int = 1
+    compute_dtype: str = "bf16"
 
     @property
     def total_compute_ops(self) -> int:
@@ -195,6 +240,8 @@ class ExecutionTrace:
                     layer_idx=ly["layer_idx"],
                     physical_layer_idx=ly["physical_layer_idx"],
                     layer_type=ly["layer_type"],
+                    compress_ratio=ly.get("compress_ratio", 1),
+                    is_hash_routed=ly.get("is_hash_routed", False),
                     forward_ops=[
                         ComputeOpRecord(
                             **{

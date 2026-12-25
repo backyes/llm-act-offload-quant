@@ -1,22 +1,27 @@
-"""Single-machine distributed dry-run tracing & 3-stream offload quantification subpackage.
+"""Single-machine distributed dry-run tracing, Dual Roofline timing, and 3-stream simulation."""
 
-Supports:
-  - Real single-machine PyTorch/TorchTitan FakeProcessGroup + Meta/FakeTensorMode tracing
-    (`trace_torchtitan_module_dryrun`)
-  - Zero-dependency single-machine symbolic dry-run tracing (`trace_symbolic_dryrun`)
-  - Roofline & optional single-GPU CUDA-Event operator duration calibration (`RooflineOpCostModel`)
-  - 3-stream (Compute || Comm || DMA Offload/Prefetch) timeline simulation & Perfetto export
-    (`simulate_trace_offload`)
-"""
-
-from .op_cost_model import RooflineOpCostModel, calibrate_unique_gemms_on_local_gpu
+from .comm_roofline import CommRooflineModel, CommRooflinePoint
+from .op_cost_model import (
+    RooflineOpCostModel,
+    calibrate_unique_gemms_on_local_gpu,
+    gemm_shape_utilization,
+)
 from .stream_simulator import (
     LayerStreamSummary,
     StreamEvent,
     TraceOffloadReport,
+    next_power_of_two,
     simulate_trace_offload,
 )
 from .symbolic_tracer import trace_symbolic_dryrun
+from .torchtitan_driver import (
+    DriverBackend,
+    install_skewed_moe_router_patch,
+    is_torchtitan_dsv4_available,
+    resolve_dsv4_flavor_and_preset,
+    run_torchtitan_dsv4_trace,
+    trace_torchtitan_fx_graph,
+)
 from .torchtitan_runtime import (
     fake_distributed_world,
     is_torch_runtime_available,
@@ -24,19 +29,26 @@ from .torchtitan_runtime import (
 )
 from .trace_ir import (
     CommOpRecord,
+    CommPrimitive,
     ComputeOpRecord,
     ExecutionTrace,
     LayerTrace,
+    PhaseType,
     SavedActivationRecord,
     TensorMeta,
 )
 
 __all__ = [
     "CommOpRecord",
+    "CommPrimitive",
+    "CommRooflineModel",
+    "CommRooflinePoint",
     "ComputeOpRecord",
+    "DriverBackend",
     "ExecutionTrace",
     "LayerStreamSummary",
     "LayerTrace",
+    "PhaseType",
     "RooflineOpCostModel",
     "SavedActivationRecord",
     "StreamEvent",
@@ -44,8 +56,15 @@ __all__ = [
     "TraceOffloadReport",
     "calibrate_unique_gemms_on_local_gpu",
     "fake_distributed_world",
+    "gemm_shape_utilization",
+    "install_skewed_moe_router_patch",
     "is_torch_runtime_available",
+    "is_torchtitan_dsv4_available",
+    "next_power_of_two",
+    "resolve_dsv4_flavor_and_preset",
+    "run_torchtitan_dsv4_trace",
     "simulate_trace_offload",
     "trace_symbolic_dryrun",
+    "trace_torchtitan_fx_graph",
     "trace_torchtitan_module_dryrun",
 ]

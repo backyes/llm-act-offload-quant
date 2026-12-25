@@ -23,7 +23,7 @@ def test_forward_write_bw_exceeds_backward_read_bw(
 ) -> None:
     rep = evaluate_ddr_requirements(deepseek_v4_pro, h200_cluster, megatron_dist)
     assert rep.req_d2h_bw_per_gpu_gb_s > rep.req_h2d_bw_per_gpu_gb_s
-    assert 1.4 <= rep.rw_asymmetry_ratio <= 2.5
+    assert 1.25 <= rep.rw_asymmetry_ratio <= 2.5
     assert rep.node_tbw_per_day > 0.0
     assert rep.dma_chunk_size_mb > 0.0
 

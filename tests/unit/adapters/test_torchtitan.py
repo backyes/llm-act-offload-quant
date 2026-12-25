@@ -48,8 +48,37 @@ def test_torchtitan_dict_to_distributed_config_and_analysis(
 
 def test_repo_torchtitan_toml_assets_load_cleanly(repo_root: Path, h200_cluster: HardwareConfig) -> None:
     toml_files = sorted((repo_root / "configs" / "torchtitan").glob("*.toml"))
-    assert len(toml_files) >= 2
+    assert len(toml_files) >= 3
     for f in toml_files:
         dist = distributed_config_from_torchtitan_toml(f, total_gpus=h200_cluster.total_gpus)
         assert dist.framework == "fsdp"
         assert dist.resolve_dp(h200_cluster.total_gpus) >= 1
+
+
+def test_torchtitan_2026_activation_remat_and_dsv4_validation(
+    deepseek_v4_pro: ModelConfig,
+    h200_cluster: HardwareConfig,
+    repo_root: Path,
+) -> None:
+    from llm_act_offload_quant.adapters import (
+        distributed_config_to_torchtitan_python_recipe,
+        validate_torchtitan_dsv4_constraints,
+    )
+
+    cfg_path = repo_root / "configs" / "torchtitan" / "deepseek_v4_pro_activation_store_fp8.toml"
+    dist = distributed_config_from_torchtitan_toml(cfg_path, total_gpus=h200_cluster.total_gpus)
+    assert dist.torchtitan_activation_store_mode is True
+    assert dist.remat_policy == "default_w13_recomp"
+    assert dist.fp8_blockwise_scale_overhead is True
+    assert dist.quantize_block_input is False
+    assert dist.keep_last_block_on_gpu is True
+    assert dist.pinned_pool_pow2_rounding is True
+    assert dist.resolve_edp_shard(h200_cluster.total_gpus) == 8
+
+    warnings = validate_torchtitan_dsv4_constraints(deepseek_v4_pro, dist, h200_cluster.total_gpus)
+    assert warnings == []
+
+    recipe = distributed_config_to_torchtitan_python_recipe(dist, deepseek_v4_pro, flavor="deepseek_v4_pro")
+    assert "Float8Blockwise128Quantizer" in recipe
+    assert "BlockRematOverride" in recipe
+    assert "layers.60" in recipe

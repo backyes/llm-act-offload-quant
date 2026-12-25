@@ -77,6 +77,24 @@ def build_recommended_distributed_config(
             ep_size=16, zero_stage=3,
         )
 
+    if model_key == "deepseek_v4_debug":
+        tp_d = 2 if total_gpus >= 4 else 1
+        ep_d = 2 if total_gpus >= 4 else 1
+        if framework == "megatron":
+            return DistributedConfig(
+                framework="megatron", tp_size=tp_d, pp_size=1, cp_size=1, ep_size=ep_d,
+                sequence_parallel=True, pp_schedule="1f1b", distributed_optimizer=True,
+            )
+        if framework == "fsdp":
+            return DistributedConfig(
+                framework="fsdp", tp_size=tp_d, pp_size=1, cp_size=1, ep_size=ep_d,
+                sequence_parallel=True, fsdp_sharding_strategy="FULL_SHARD",
+                torchtitan_activation_store_mode=True,
+            )
+        return DistributedConfig(
+            framework="deepspeed", tp_size=tp_d, pp_size=1, cp_size=1, ep_size=ep_d, zero_stage=3,
+        )
+
     if model_key in ("deepseek_v4", "deepseek_v4_flash"):
         tp_m = 2 if model_key == "deepseek_v4_flash" else 4
         pp_m = 2 if model_key == "deepseek_v4_flash" else 4
@@ -88,7 +106,7 @@ def build_recommended_distributed_config(
             )
         if framework == "fsdp":
             return DistributedConfig(
-                framework="fsdp", tp_size=2, pp_size=1, cp_size=2, ep_size=ep_m,
+                framework="fsdp", tp_size=2, pp_size=1, cp_size=1, ep_size=ep_m,
                 sequence_parallel=True, fsdp_sharding_strategy="FULL_SHARD",
             )
         return DistributedConfig(

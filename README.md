@@ -42,55 +42,48 @@ llm-act-offload-quant/
 │   │   ├── deepseek_v4_pro.json
 │   │   ├── deepseek_v4.json
 │   │   ├── deepseek_v4_flash.json
+│   │   ├── deepseek_v4_debug.json
 │   │   ├── glm_53.json
 │   │   └── glm_54.json
 │   └── torchtitan/
 │       ├── glm_54_hsdp_fp8_offload.toml
-│       └── deepseek_v4_pro_fsdp2_offload.toml
+│       ├── deepseek_v4_pro_fsdp2_offload.toml
+│       └── deepseek_v4_pro_activation_store_fp8.toml
 ├── docs/
 │   ├── architecture/
-│   │   ├── 01_overall_and_module_design.md       # 总体设计方案与模块设计（先行文档）
-│   │   └── 02_detailed_source_design.md          # 关键源码子包详细设计说明书
+│   │   ├── 01_overall_and_module_design.md          # 总体设计方案与模块设计（先行文档）
+│   │   ├── 02_detailed_source_design.md             # 关键源码子包详细设计说明书
+│   │   ├── 03_torchtitan_dryrun_tracing_design.md   # 单机 TorchTitan Dry-Run 追踪设计
+│   │   └── 04_torchtitan_dsv4_dynamic_roofline.md   # TorchTitan DeepSeek-V4 双 Roofline 与校验标定设计
+│   ├── dashboard/
+│   │   ├── panorama_data.json                       # 1,008 点全景扫参基准数据
+│   │   └── offload_panorama_dashboard.html          # InferenceX 风格交互式全景仪表盘
 │   └── reports/
-│       └── 03_frontier_models_analysis_report.md # 六大前沿模型收益/成本/DDR 特性实测报告
+│       └── 03_frontier_models_analysis_report.md    # 六大前沿模型收益/成本/DDR 特性实测报告
 ├── src/llm_act_offload_quant/
-│   ├── __init__.py                      # 顶层统一公共 API Facade
+│   ├── __init__.py                      # 顶层统一公共 API Facade (v1.4.0)
 │   ├── __main__.py                      # `python -m llm_act_offload_quant` 入口
 │   ├── core/                            # 领域数据契约、强校验与物理常量
-│   │   ├── constants.py
-│   │   └── schemas.py
-│   ├── modeling/                        # 纯数学物理建模引擎（参数/FLOPs/激活/集合通信）
-│   │   ├── params_flops.py
-│   │   ├── activations.py
-│   │   └── communication.py
-│   ├── distributed/                     # 可插拔分布式架构分析器（Strategy + Registry）
-│   │   ├── base.py
-│   │   ├── fsdp.py
-│   │   ├── megatron.py
-│   │   ├── deepspeed.py
-│   │   └── registry.py
-│   ├── evaluation/                      # 7 维 DDR 介质评估与 TCO/ROI 经济性评估
-│   │   ├── ddr_media.py
-│   │   └── cost_benefit.py
-│   ├── adapters/                        # HuggingFace JSON & TorchTitan TOML 双向适配
-│   │   ├── huggingface.py
-│   │   └── torchtitan.py
-│   ├── tracing/                         # 单机 TorchTitan Dry-Run 追踪与三流卸载仿真
-│   │   ├── trace_ir.py                  # 统一 ExecutionTrace IR（Shape/计算流/通信流/保存激活）
-│   │   ├── torchtitan_runtime.py        # 真实单机 FakePG + Meta/FakeTensorMode + saved_tensors_hooks
-│   │   ├── symbolic_tracer.py           # 零依赖单机符号 Dry-Run 追踪器
-│   │   ├── op_cost_model.py             # GPU Roofline + 可选单卡 CUDA Event 算子耗时标定
-│   │   └── stream_simulator.py          # Compute || Comm || DMA 三流并行仿真 & Perfetto 导出
-│   ├── catalog/                         # 前沿模型、GPU/DDR 硬件平台与推荐拓扑目录
-│   │   ├── models.py
-│   │   ├── hardware.py
-│   │   └── topologies.py
-│   └── cli/                             # 命令行路由与表格报告渲染
-│       ├── formatting.py
-│       └── main.py
-├── tests/                               # 镜像测试金字塔（单元测试 + 端到端集成测试）
+│   ├── modeling/                        # 纯数学物理建模引擎（含 DeepSeek-V4 异构 SWA/CSA/HCA 与精确 FLOPs）
+│   ├── distributed/                     # 可插拔分布式架构分析器（FSDP / Megatron / DeepSpeed）
+│   ├── evaluation/                      # 7 维 DDR 介质评估、Trace 直通桥接（trace_bridge）、TCO/ROI 与全景扫参
+│   ├── adapters/                        # HuggingFace JSON & TorchTitan 2026 ActivationRemat/Python Recipe 双向适配
+│   ├── tracing/                         # 单机 TorchTitan DeepSeek-V4 驱动、双 Roofline 与 ActivationStore 仿真
+│   │   ├── trace_ir.py                  # 统一 ExecutionTrace IR（launch->wait DAG / storage_id / remat）
+│   │   ├── torchtitan_driver.py         # TorchTitan deepseek_v4 驱动（FakePG+Meta / GraphTrainer FX / 符号回退）
+│   │   ├── torchtitan_runtime.py        # 单机 FakePG + FakeTensorMode + wait_tensor + saved_tensors_hooks
+│   │   ├── symbolic_tracer.py           # 零依赖 DeepSeek-V4 异构层高精度符号追踪器
+│   │   ├── op_cost_model.py             # 计算 Roofline（BF16/FP8/FP4/FP32 Ridge Point + GEMM 形状衰减）
+│   │   ├── comm_roofline.py             # 通信 Roofline（alpha-beta 延迟/带宽区 + 小包爬坡 + 2D 层次集合通信）
+│   │   └── stream_simulator.py          # ActivationStore 三流仿真（Float8Blockwise128 / 2的幂池 / PP 双向争抢）
+│   ├── validation/                      # 动态 Trace vs 解析模型误差校验与多规模标定
+│   │   ├── comparator.py                # MAE / MAPE 逐项对账报告
+│   │   └── calibrator.py                # 多卡规模 × 负载特征扫参拟合 CalibrationProfile
+│   ├── catalog/                         # 前沿模型（含 deepseek_v4_debug）、GPU/DDR 硬件平台与推荐拓扑
+│   └── cli/                             # 命令行路由（analyze / trace / trace-dsv4 / validate / panorama 等）
+├── tests/                               # 镜像测试金字塔（64 项单元测试 + 端到端集成测试）
 │   ├── conftest.py
-│   ├── unit/{core,modeling,distributed,evaluation,adapters,tracing,catalog}/
+│   ├── unit/{core,modeling,distributed,evaluation,adapters,tracing,validation,catalog}/
 │   └── integration/test_cli_e2e.py
 └── scripts/
     └── generate_frontier_benchmarks.py  # 一键复现全量前沿模型对比基准
@@ -101,26 +94,28 @@ llm-act-offload-quant/
 ## 快速开始
 
 ```bash
-# 1. 一键校验代码规范 + 全部 48 项单元与集成测试
+# 1. 一键校验代码规范 + 全部 64 项单元与集成测试
 make check
 
-# 2. 单机运行 TorchTitan + HuggingFace Dry-Run 追踪（输出精确算子 Shape、通信流、计算流、保存激活与三流卸载带宽/容量，导出 Perfetto 时间轴）
-PYTHONPATH=src python3 -m llm_act_offload_quant trace \
-  --hf-config configs/huggingface/deepseek_v4_pro.json \
-  --torchtitan-config configs/torchtitan/deepseek_v4_pro_fsdp2_offload.toml \
-  --show-layer-ops \
-  --export-chrome-trace /tmp/ds_v4_pro_3stream.json
+# 2. 对照 TorchTitan deepseek_v4 分支运行单机动态追踪 + 双 Roofline + ActivationStore + TCO 直通评估
+PYTHONPATH=src python3 -m llm_act_offload_quant trace-dsv4 \
+  --flavor deepseek_v4_pro --num-nodes 32 --compute-dtype fp8 \
+  --strategy ddr_offload_fp8 --remat-policy default_w13_recomp \
+  --evaluate-tco --export-chrome-trace /tmp/ds_v4_pro_3stream.json
 
-# 3. 运行六大前沿模型全量收益/成本/框架/DDR 介质矩阵基准
+# 3. 动态 Trace vs 解析器 FSDPAnalyzer MAE/MAPE 校验，或跨多卡规模/负载拟合标定曲线
+PYTHONPATH=src python3 -m llm_act_offload_quant validate \
+  --model deepseek_v4_pro --framework fsdp --num-nodes 32 --tp 4 --cp 1 --ep 32
+PYTHONPATH=src python3 -m llm_act_offload_quant validate \
+  --model deepseek_v4_pro --framework fsdp --compute-dtype fp8 \
+  --calibrate --node-counts 1,8,32,128 --seq-lens 4096,32768 --skew-factors 1.0,1.25
+
+# 4. 运行六大前沿模型全量收益/成本/框架/DDR 介质矩阵基准
 make bench
 
-# 4. 激活重计算 vs 激活卸载 TCO/ROI 全策略对比
+# 5. 激活重计算 vs 激活卸载 TCO/ROI 全策略对比
 PYTHONPATH=src python3 -m llm_act_offload_quant compare-strategies \
   --model deepseek_v4_pro --framework megatron --tokens-t 15
-
-# 5. FSDP (TorchTitan) vs Megatron-LM vs DeepSpeed 横向对比
-PYTHONPATH=src python3 -m llm_act_offload_quant compare-frameworks \
-  --model kimi_k3 --strategy ddr_offload_fp8
 ```
 
 ---

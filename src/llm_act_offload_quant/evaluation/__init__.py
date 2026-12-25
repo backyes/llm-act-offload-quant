@@ -1,4 +1,4 @@
-"""Hardware media and economic TCO/ROI evaluation subpackage."""
+"""Hardware media, trace-driven bridge, and economic TCO/ROI evaluation subpackage."""
 
 from .cost_benefit import (
     ALL_STRATEGIES,
@@ -19,6 +19,10 @@ from .panorama import (
     export_panorama_json,
     generate_panorama_dataset,
 )
+from .trace_bridge import (
+    evaluate_trace_ddr_and_tco,
+    trace_to_architecture_result,
+)
 
 __all__ = [
     "ALL_STRATEGIES",
@@ -31,7 +35,9 @@ __all__ = [
     "evaluate_ddr_requirements",
     "evaluate_media_matrix",
     "evaluate_strategy_tco",
+    "evaluate_trace_ddr_and_tco",
     "export_panorama_json",
     "generate_panorama_dataset",
     "snap_node_ddr_gb",
+    "trace_to_architecture_result",
 ]

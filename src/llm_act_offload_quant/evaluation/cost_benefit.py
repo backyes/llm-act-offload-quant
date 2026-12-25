@@ -44,7 +44,7 @@ def evaluate_strategy_tco(
     if auto_provision_ddr and not report.ddr_cap_sufficient and report.arch.offload_enabled:
         hw_sized = copy.copy(hw)
         hw_sized.ddr_capacity_per_node_gb = provisioned_node_ddr
-        report = evaluate_ddr_requirements(model, hw_sized, dist)
+        report = evaluate_ddr_requirements(model, hw_sized, dist, arch=report.arch)
 
     total_tokens = cost.training_tokens_t * 1e12
     training_seconds = total_tokens / max(report.tokens_per_sec, 1e-6)

@@ -86,3 +86,52 @@ def test_cli_trace_dryrun_and_perfetto_export(capsys, repo_root: Path, tmp_path:
     assert ir_path.exists()
     assert chrome_path.exists()
 
+
+def test_cli_trace_dsv4_and_validate_calibrate(capsys, tmp_path: Path) -> None:
+    recipe_path = tmp_path / "dsv4_recipe.py"
+    rc = main([
+        "trace-dsv4",
+        "--flavor", "debugmodel",
+        "--num-nodes", "1",
+        "--compute-dtype", "fp8",
+        "--strategy", "ddr_offload_fp8",
+        "--evaluate-tco",
+        "--export-python-recipe", str(recipe_path),
+    ])
+    assert rc == 0
+    txt = capsys.readouterr().out
+    assert "TorchTitan DeepSeek-V4 Trace (debugmodel" in txt
+    assert "Dual Roofline:" in txt
+    assert "Trace-Bridged TCO" in txt
+    assert recipe_path.exists()
+    assert "build_model_config" in recipe_path.read_text(encoding="utf-8")
+
+    rc_val = main([
+        "validate",
+        "--model", "deepseek_v4_debug",
+        "--framework", "fsdp",
+        "--num-nodes", "1",
+        "--tp", "2",
+        "--ep", "2",
+    ])
+    assert rc_val == 0
+    txt_val = capsys.readouterr().out
+    assert "Dynamic Trace vs. Analytical Validation" in txt_val
+    assert "Core MAPE" in txt_val
+
+    prof_path = tmp_path / "cal_profile.json"
+    rc_cal = main([
+        "validate",
+        "--model", "deepseek_v4_debug",
+        "--framework", "fsdp",
+        "--calibrate",
+        "--node-counts", "1,4",
+        "--seq-lens", "4096",
+        "--skew-factors", "1.0,1.25",
+        "--export-profile", str(prof_path),
+    ])
+    assert rc_cal == 0
+    txt_cal = capsys.readouterr().out
+    assert "Multi-Scale TorchTitan Calibration Profile" in txt_cal
+    assert prof_path.exists()
+

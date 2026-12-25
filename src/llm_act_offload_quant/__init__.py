@@ -1,11 +1,13 @@
-"""LLM Activation Offloading (HBM -> DDR) Quantitative Modeling & TCO Engine.
+"""LLM Activation Offloading (HBM -> DDR) Quantitative Modeling, Tracing & Calibration Engine.
 
 Domain-layered public facade:
   - core:         Validated domain schemas & shared constants
   - modeling:     Analytical params/FLOPs/activations/communication equations
   - distributed:  Pluggable FSDP/TorchTitan, Megatron-LM, and DeepSpeed analyzers
-  - evaluation:   7-dimension DDR media sizing & Recomputation vs. Offloading TCO/ROI
-  - adapters:     HuggingFace `config.json` & PyTorch TorchTitan TOML converters
+  - tracing:      Single-machine TorchTitan DeepSeek-V4 driver, Dual Roofline, ActivationStore simulator
+  - evaluation:   7-dimension DDR media sizing, trace bridge, TCO/ROI, and Pareto panorama
+  - validation:   Dynamic-trace vs. analytical comparator (MAE/MAPE) & multi-scale calibrator
+  - adapters:     HuggingFace `config.json` & PyTorch TorchTitan 2026 config converters
   - catalog:      2026 Frontier LLMs (Kimi-K3, DeepSeek-V4*, GLM-5.3/5.4) & HW presets
   - cli:          Command-line application & report renderers
 """
@@ -13,10 +15,12 @@ Domain-layered public facade:
 from .adapters import (
     distributed_config_from_torchtitan_dict,
     distributed_config_from_torchtitan_toml,
+    distributed_config_to_torchtitan_python_recipe,
     distributed_config_to_torchtitan_toml,
     model_config_from_hf_dict,
     model_config_from_hf_json,
     model_config_to_hf_dict,
+    validate_torchtitan_dsv4_constraints,
 )
 from .catalog import (
     build_recommended_distributed_config,
@@ -35,6 +39,7 @@ from .core import (
     HardwareConfig,
     LayerActivationBreakdown,
     ModelConfig,
+    RematPolicyType,
     StrategyComparisonReport,
     StrategyTCOResult,
 )
@@ -59,10 +64,13 @@ from .evaluation import (
     evaluate_ddr_requirements,
     evaluate_media_matrix,
     evaluate_strategy_tco,
+    evaluate_trace_ddr_and_tco,
     export_panorama_json,
     generate_panorama_dataset,
+    trace_to_architecture_result,
 )
 from .modeling import (
+    compute_dsv4_sparse_attention_fwd_flops,
     compute_layer_activations,
     compute_layer_flops_per_rank,
     compute_layer_times_ms,
@@ -71,6 +79,8 @@ from .modeling import (
 )
 from .tracing import (
     CommOpRecord,
+    CommRooflineModel,
+    CommRooflinePoint,
     ComputeOpRecord,
     ExecutionTrace,
     LayerStreamSummary,
@@ -82,13 +92,28 @@ from .tracing import (
     TraceOffloadReport,
     calibrate_unique_gemms_on_local_gpu,
     fake_distributed_world,
+    gemm_shape_utilization,
+    install_skewed_moe_router_patch,
     is_torch_runtime_available,
+    is_torchtitan_dsv4_available,
+    next_power_of_two,
+    resolve_dsv4_flavor_and_preset,
+    run_torchtitan_dsv4_trace,
     simulate_trace_offload,
     trace_symbolic_dryrun,
+    trace_torchtitan_fx_graph,
     trace_torchtitan_module_dryrun,
 )
+from .validation import (
+    CalibrationProfile,
+    CalibrationSample,
+    MetricDelta,
+    TraceValidationReport,
+    calibrate_across_scales_and_workloads,
+    compare_trace_vs_analytical,
+)
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "ALL_STRATEGIES",
@@ -96,7 +121,11 @@ __all__ = [
     "FRONTIER_MODEL_KEYS",
     "ArchitectureAnalysisResult",
     "BaseDistributedAnalyzer",
+    "CalibrationProfile",
+    "CalibrationSample",
     "CommOpRecord",
+    "CommRooflineModel",
+    "CommRooflinePoint",
     "ComputeOpRecord",
     "CostConfig",
     "DDRRequirementsReport",
@@ -110,8 +139,10 @@ __all__ = [
     "LayerTrace",
     "MediaTierEvaluation",
     "MegatronAnalyzer",
+    "MetricDelta",
     "ModelConfig",
     "PanoramaPoint",
+    "RematPolicyType",
     "RooflineOpCostModel",
     "SavedActivationRecord",
     "StrategyComparisonReport",
@@ -119,39 +150,54 @@ __all__ = [
     "StreamEvent",
     "TensorMeta",
     "TraceOffloadReport",
+    "TraceValidationReport",
     "analyze_architecture",
     "analyze_deepspeed",
     "analyze_fsdp",
     "analyze_megatron",
     "build_recommended_distributed_config",
+    "calibrate_across_scales_and_workloads",
     "calibrate_unique_gemms_on_local_gpu",
     "clone_preset_hw",
     "clone_preset_model",
     "compare_recomp_vs_offload",
+    "compare_trace_vs_analytical",
+    "compute_dsv4_sparse_attention_fwd_flops",
     "compute_layer_activations",
     "compute_layer_flops_per_rank",
     "compute_layer_times_ms",
     "compute_model_params",
     "distributed_config_from_torchtitan_dict",
     "distributed_config_from_torchtitan_toml",
+    "distributed_config_to_torchtitan_python_recipe",
     "distributed_config_to_torchtitan_toml",
     "estimate_layer_comm_time_ms",
     "evaluate_ddr_requirements",
     "evaluate_media_matrix",
     "evaluate_strategy_tco",
+    "evaluate_trace_ddr_and_tco",
     "export_panorama_json",
     "fake_distributed_world",
+    "gemm_shape_utilization",
     "generate_panorama_dataset",
     "get_analyzer",
     "get_default_cost_config",
     "get_hardware_presets",
     "get_model_presets",
+    "install_skewed_moe_router_patch",
     "is_torch_runtime_available",
+    "is_torchtitan_dsv4_available",
     "model_config_from_hf_dict",
     "model_config_from_hf_json",
     "model_config_to_hf_dict",
+    "next_power_of_two",
     "register_analyzer",
+    "resolve_dsv4_flavor_and_preset",
+    "run_torchtitan_dsv4_trace",
     "simulate_trace_offload",
     "trace_symbolic_dryrun",
+    "trace_to_architecture_result",
+    "trace_torchtitan_fx_graph",
     "trace_torchtitan_module_dryrun",
+    "validate_torchtitan_dsv4_constraints",
 ]
